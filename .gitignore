@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Environment & Secrets
+.env
+
+# Uploads (keep folder structure)
+uploads/*
+!uploads/.gitkeep
+
+# Local SQLite runtime journal files
+database/*.db-journal
+database/*.db-wal
+database/*.db-shm
+
+# Node preview dependencies
+node_modules/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

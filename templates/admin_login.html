@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Librarian Login — BookBridge{% endblock %}
+
+{% block content %}
+  <div class="form-wrap" style="max-width: 460px;">
+    <div class="form-panel">
+      <p class="section-kicker">College Library Desk</p>
+      <h1 style="font-size: 1.65rem;">Librarian Sign In</h1>
+      <p class="form-lead">Secure staff portal to manage physical inventory, approve requests, confirm handovers, and log returns.</p>
+
+      <form method="post" action="{{ url_for('librarian_login', next=request.args.get('next', '')) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-group">
+          <label for="email">Librarian Email</label>
+          <input type="email" id="email" name="email" value="{{ email or '' }}" placeholder="librarian@college.edu" required autocomplete="email">
+        </div>
+
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" required autocomplete="current-password">
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Sign In as Librarian</button>
+      </form>
+
+      {% if not has_librarian %}
+        <div style="margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border); text-align: center; font-size: 0.88rem; color: var(--ink-muted);">
+          First-time deployment? <a href="{{ url_for('librarian_setup') }}" class="text-link">Create Librarian Account</a>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+{% endblock %}

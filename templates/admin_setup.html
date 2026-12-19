@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Librarian Setup — BookBridge{% endblock %}
+
+{% block content %}
+  <div class="form-wrap" style="max-width: 500px;">
+    <div class="form-panel">
+      <p class="section-kicker">One-Time Setup</p>
+      <h1 style="font-size: 1.65rem;">Create Librarian Account</h1>
+      <p class="form-lead">Configure the initial college librarian account. This page locks permanently once saved.</p>
+
+      <form method="post" action="{{ url_for('librarian_setup') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="full_name">Full Name</label>
+            <input type="text" id="full_name" name="full_name" value="{{ form.get('full_name', '') }}" placeholder="Head Librarian" required>
+          </div>
+          <div class="form-group">
+            <label for="staff_id">Staff ID</label>
+            <input type="text" id="staff_id" name="staff_id" value="{{ form.get('staff_id', 'LIB-01') }}" placeholder="LIB-01" required>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="email">Librarian Email</label>
+          <input type="email" id="email" name="email" value="{{ form.get('email', '') }}" placeholder="librarian@college.edu" required>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="password">Password</label>
+            <input type="password" id="password" name="password" minlength="8" required>
+            <span class="form-hint">Minimum 8 characters.</span>
+          </div>
+
+          <div class="form-group">
+            <label for="confirm_password">Confirm Password</label>
+            <input type="password" id="confirm_password" name="confirm_password" minlength="8" required>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Create Librarian Account</button>
+      </form>
+    </div>
+  </div>
+{% endblock %}

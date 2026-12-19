@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Student Registration — BookBridge{% endblock %}
+
+{% block content %}
+  <div class="form-wrap" style="max-width: 540px;">
+    <div class="form-panel">
+      <p class="section-kicker">Student Portal</p>
+      <h1 style="font-size: 1.65rem;">Register Student Account</h1>
+      <p class="form-lead">Create your BookBridge account to reserve CSE books online and collect them physically from the college library counter.</p>
+
+      <form method="post" action="{{ url_for('student_register', next=request.args.get('next', '')) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-group">
+          <label for="full_name">Full Name</label>
+          <input type="text" id="full_name" name="full_name" value="{{ form.get('full_name', '') }}" placeholder="e.g. Sanika Gowda" required autocomplete="name">
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="email">College Email</label>
+            <input type="email" id="email" name="email" value="{{ form.get('email', '') }}" placeholder="student@college.edu" required autocomplete="email">
+          </div>
+
+          <div class="form-group">
+            <label for="usn">USN / Roll Number</label>
+            <input type="text" id="usn" name="usn" value="{{ form.get('usn', '') }}" placeholder="e.g. 1RV22CS045" required>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="department">Department</label>
+            <input type="text" id="department" name="department" value="{{ form.get('department', 'CSE') }}" placeholder="CSE">
+          </div>
+
+          <div class="form-group">
+            <label for="semester">Semester</label>
+            <select id="semester" name="semester">
+              {% for sem in ['1st Sem', '2nd Sem', '3rd Sem', '4th Sem', '5th Sem', '6th Sem', '7th Sem', '8th Sem'] %}
+                <option value="{{ sem }}" {% if form.get('semester') == sem %}selected{% endif %}>{{ sem }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="password">Password</label>
+            <input type="password" id="password" name="password" minlength="8" required autocomplete="new-password">
+            <span class="form-hint">Minimum 8 characters.</span>
+          </div>
+
+          <div class="form-group">
+            <label for="confirm_password">Confirm Password</label>
+            <input type="password" id="confirm_password" name="confirm_password" minlength="8" required autocomplete="new-password">
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Create Student Account</button>
+      </form>
+
+      <div style="margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border); text-align: center; font-size: 0.88rem; color: var(--ink-muted);">
+        Already registered? <a href="{{ url_for('student_login', next=request.args.get('next', '')) }}" class="text-link">Sign in</a>
+      </div>
+    </div>
+  </div>
+{% endblock %}

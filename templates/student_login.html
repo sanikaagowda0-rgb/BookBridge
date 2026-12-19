@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Student Login — BookBridge{% endblock %}
+
+{% block content %}
+  <div class="form-wrap" style="max-width: 460px;">
+    <div class="form-panel">
+      <p class="section-kicker">Student Portal</p>
+      <h1 style="font-size: 1.65rem;">Student Sign In</h1>
+      <p class="form-lead">Sign in to request physical library books, view approval status, and check your due dates.</p>
+
+      <form method="post" action="{{ url_for('student_login', next=request.args.get('next', '')) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-group">
+          <label for="email">College Email or USN</label>
+          <input type="text" id="email" name="email" value="{{ email or '' }}" placeholder="e.g. ananya.rao@cse.edu or 1RV22CS014" required autocomplete="username">
+        </div>
+
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" required autocomplete="current-password">
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Sign In as Student</button>
+      </form>
+
+      <div style="margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border); text-align: center; font-size: 0.88rem; color: var(--ink-muted);">
+        New student? <a href="{{ url_for('student_register', next=request.args.get('next', '')) }}" class="text-link">Create a student account</a>
+      </div>
+    </div>
+  </div>
+{% endblock %}

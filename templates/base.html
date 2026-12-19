@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <meta name="description" content="BookBridge — CSE Digital Library and College Library Book Exchange System. Browse books, check physical copy availability, and reserve for counter collection.">
+  <meta property="og:title" content="BookBridge — CSE Digital Library & College Library Book Exchange">
+  <meta property="og:description" content="Explore CSE textbooks, reserve available copies online, and collect or return them physically at the college library counter.">
+  <title>{% block title %}BookBridge — CSE Digital Library &amp; College Library Book Exchange{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+
+  <header class="site-header">
+    <nav class="navbar" aria-label="Main navigation">
+      <a href="{{ url_for('index') }}" class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v18H4.5A2.5 2.5 0 0 0 2 23V5.5z"/>
+          <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v18h7.5a2.5 2.5 0 0 1 2.5 2V5.5z"/>
+        </svg>
+        <span>BookBridge</span>
+      </a>
+
+      <ul class="nav-links">
+        <li><a href="{{ url_for('index') }}" class="{{ 'active' if request.endpoint == 'index' else '' }}">Home</a></li>
+        <li><a href="{{ url_for('explore') }}" class="{{ 'active' if request.endpoint in ('explore', 'book_details', 'borrow_book') else '' }}">Explore Books</a></li>
+        <li><a href="{{ url_for('index') }}#collection-info">Library Counter</a></li>
+        <li><a href="{{ url_for('student_dashboard') if current_student else url_for('my_books') }}" class="{{ 'active' if request.endpoint in ('my_books', 'student_dashboard') else '' }}">My Books</a></li>
+        <li><a href="{{ url_for('about') }}" class="{{ 'active' if request.endpoint == 'about' else '' }}">About</a></li>
+      </ul>
+
+      <div class="nav-actions">
+        {% if current_librarian %}
+          <a href="{{ url_for('librarian_dashboard') }}" class="btn btn-primary btn-sm">Librarian Desk</a>
+          <form method="post" action="{{ url_for('librarian_logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-ghost btn-sm">Logout</button>
+          </form>
+        {% elif current_student %}
+          <a href="{{ url_for('student_dashboard') }}" class="btn btn-secondary btn-sm">Student Dashboard</a>
+          <form method="post" action="{{ url_for('student_logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-ghost btn-sm">Logout</button>
+          </form>
+        {% else %}
+          <a href="{{ url_for('student_login') }}" class="btn btn-secondary btn-sm">Student Login</a>
+          <a href="{{ url_for('librarian_login') }}" class="btn btn-primary btn-sm">Librarian Login</a>
+        {% endif %}
+      </div>
+
+      <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Open menu" aria-expanded="false" aria-controls="mobileDrawer">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="4" y1="7" x2="20" y2="7"/>
+          <line x1="4" y1="12" x2="20" y2="12"/>
+          <line x1="4" y1="17" x2="20" y2="17"/>
+        </svg>
+      </button>
+    </nav>
+
+    <div class="mobile-drawer" id="mobileDrawer">
+      <ul>
+        <li><a href="{{ url_for('index') }}">Home</a></li>
+        <li><a href="{{ url_for('explore') }}">Explore Books</a></li>
+        <li><a href="{{ url_for('index') }}#collection-info">Library Counter</a></li>
+        <li><a href="{{ url_for('student_dashboard') if current_student else url_for('my_books') }}">My Books</a></li>
+        <li><a href="{{ url_for('about') }}">About</a></li>
+      </ul>
+      {% if current_librarian %}
+        <a href="{{ url_for('librarian_dashboard') }}" class="btn btn-primary btn-block" style="margin-bottom: 0.5rem;">Librarian Desk</a>
+        <form method="post" action="{{ url_for('librarian_logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-secondary btn-block">Logout</button>
+        </form>
+      {% elif current_student %}
+        <a href="{{ url_for('student_dashboard') }}" class="btn btn-primary btn-block" style="margin-bottom: 0.5rem;">Student Dashboard</a>
+        <form method="post" action="{{ url_for('student_logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-secondary btn-block">Logout</button>
+        </form>
+      {% else %}
+        <a href="{{ url_for('student_login') }}" class="btn btn-secondary btn-block" style="margin-bottom: 0.5rem;">Student Login</a>
+        <a href="{{ url_for('librarian_login') }}" class="btn btn-primary btn-block">Librarian Login</a>
+      {% endif %}
+    </div>
+  </header>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flash-stack" role="status" aria-live="polite">
+        {% for category, message in messages %}
+          <div class="flash-item flash-{{ category }}">
+            <span>{{ message }}</span>
+            <button type="button" class="flash-dismiss" aria-label="Close message">&times;</button>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a href="{{ url_for('index') }}" class="footer-brand">BookBridge</a>
+          <p>Connected directly to the college library. Students browse and reserve CSE books online and collect or return physical copies at the designated counter.</p>
+        </div>
+
+        <div class="footer-col">
+          <h4>Quick Links</h4>
+          <ul>
+            <li><a href="{{ url_for('index') }}">Home</a></li>
+            <li><a href="{{ url_for('explore') }}">Explore Books</a></li>
+            <li><a href="{{ url_for('student_login') }}">Student Login</a></li>
+            <li><a href="{{ url_for('student_register') }}">Student Register</a></li>
+            <li><a href="{{ url_for('librarian_login') }}">Librarian Login</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Popular Subjects</h4>
+          <ul>
+            {% for cat in categories[:5] %}
+              <li><a href="{{ url_for('explore', category=cat) }}">{{ cat }}</a></li>
+            {% endfor %}
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Physical Library Desk</h4>
+          <p>{{ library_info.counter_location }}</p>
+          <p>{{ library_info.contact_email }}</p>
+          <p>{{ library_info.opening_hours }}</p>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <p>© {{ current_year }} BookBridge — CSE Digital Library &amp; College Library Book Exchange System.</p>
+        <p>Built with Python, Flask &amp; SQLite</p>
+      </div>
+    </div>
+  </footer>
+
+  <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-dialog">
+      <h3 id="confirmModalTitle">Confirm Action</h3>
+      <p id="confirmModalMessage">Are you sure you want to continue?</p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="confirmModalCancel">Cancel</button>
+        <button type="button" class="btn btn-danger btn-sm" id="confirmModalAccept">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/script.js') }}"></script>
+</body>
+</html>

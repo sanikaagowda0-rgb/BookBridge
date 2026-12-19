@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}Student Dashboard — BookBridge{% endblock %}
+
+{% block content %}
+  <section class="page-header">
+    <div class="container">
+      <div class="section-header-row" style="margin-bottom: 0;">
+        <div>
+          <p class="section-kicker">Student Dashboard</p>
+          <h1>Welcome, {{ current_student.full_name }}</h1>
+          <p class="tabular">{{ current_student.usn }} · {{ current_student.email }} · {{ current_student.department }} ({{ current_student.semester }})</p>
+        </div>
+        <a href="{{ url_for('explore') }}" class="btn btn-primary btn-sm">Explore &amp; Request Books</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Pending Requests</div>
+          <div class="kpi-num">{{ pending_requests|length }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Approved (Ready to Collect)</div>
+          <div class="kpi-num">{{ approved_requests|length }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Currently Borrowed</div>
+          <div class="kpi-num">{{ borrowed_books|length }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Borrowing History</div>
+          <div class="kpi-num">{{ history_records|length }}</div>
+        </div>
+      </div>
+
+      <div class="notice-bar">
+        <strong>Physical Collection Reminder:</strong> Books are never delivered digitally. Once a request is marked <strong>Approved</strong>, visit <strong>{{ library_info.counter_location }}</strong> ({{ library_info.opening_hours }}) with your College ID card to collect the physical copy.
+      </div>
+
+      <!-- Approved: Ready for Physical Pickup -->
+      <h2 class="section-heading" style="font-size: 1.35rem; margin: 1.75rem 0 0.75rem;">Approved — Ready to Collect at Library Counter</h2>
+      <div class="table-scroll" style="margin-bottom: 2rem;">
+        <table class="data-table">
+          <thead>
+            <tr><th>Req ID</th><th>Book</th><th>Shelf</th><th>Approved Date</th><th>Status</th><th>Librarian Note</th></tr>
+          </thead>
+          <tbody>
+            {% for req in approved_requests %}
+              <tr>
+                <td class="tabular">#{{ req.request_id }}</td>
+                <td><a href="{{ url_for('book_details', book_id=req.book_id) }}" style="font-weight: 600; color: var(--navy);">{{ req.title }}</a><div style="font-size: 0.78rem; color: var(--ink-muted);">{{ req.author }}</div></td>
+                <td class="shelf-code">{{ req.shelf_location }}</td>
+                <td class="tabular">{{ req.approved_date or '—' }}</td>
+                <td><span class="status-text status-approved">Approved</span></td>
+                <td>{{ req.librarian_notes or 'Present your College ID at the counter.' }}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="6" style="text-align: center; padding: 1.4rem; color: var(--ink-muted);">No approved requests waiting for pickup right now.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Currently Borrowed & Overdue -->
+      <h2 class="section-heading" style="font-size: 1.35rem; margin: 1.75rem 0 0.75rem;">Currently Borrowed Books &amp; Return Dates</h2>
+      <div class="table-scroll" style="margin-bottom: 2rem;">
+        <table class="data-table">
+          <thead>
+            <tr><th>Req ID</th><th>Book</th><th>Shelf</th><th>Borrowed Date</th><th>Return Due Date</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            {% for req in borrowed_books %}
+              <tr>
+                <td class="tabular">#{{ req.request_id }}</td>
+                <td><a href="{{ url_for('book_details', book_id=req.book_id) }}" style="font-weight: 600; color: var(--navy);">{{ req.title }}</a><div style="font-size: 0.78rem; color: var(--ink-muted);">{{ req.author }}</div></td>
+                <td class="shelf-code">{{ req.shelf_location }}</td>
+                <td class="tabular">{{ req.borrow_date or '—' }}</td>
+                <td class="tabular" style="{% if req.status == 'Overdue' %}color: var(--status-err); font-weight: 700;{% endif %}">{{ req.due_date or '—' }}</td>
+                <td><span class="status-text status-{{ req.status|lower }}">{{ req.status }}</span></td>
+              </tr>
+            {% else %}
+              <tr><td colspan="6" style="text-align: center; padding: 1.4rem; color: var(--ink-muted);">You do not currently have any physical books checked out.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Pending Requests -->
+      <h2 class="section-heading" style="font-size: 1.35rem; margin: 1.75rem 0 0.75rem;">Pending Borrowing Requests</h2>
+      <div class="table-scroll" style="margin-bottom: 2rem;">
+        <table class="data-table">
+          <thead>
+            <tr><th>Req ID</th><th>Book</th><th>Requested</th><th>Available Copies</th><th>Status</th><th>Your Note</th></tr>
+          </thead>
+          <tbody>
+            {% for req in pending_requests %}
+              <tr>
+                <td class="tabular">#{{ req.request_id }}</td>
+                <td><a href="{{ url_for('book_details', book_id=req.book_id) }}" style="font-weight: 600; color: var(--navy);">{{ req.title }}</a><div style="font-size: 0.78rem; color: var(--ink-muted);">{{ req.author }}</div></td>
+                <td class="tabular">{{ req.request_date }}</td>
+                <td class="tabular">{{ req.available_copies }}/{{ req.total_copies }}</td>
+                <td><span class="status-text status-pending">Pending</span></td>
+                <td>{{ req.notes or '—' }}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="6" style="text-align: center; padding: 1.4rem; color: var(--ink-muted);">No pending requests. Browse the catalog to request a book.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <!-- History -->
+      <h2 class="section-heading" style="font-size: 1.35rem; margin: 1.75rem 0 0.75rem;">Borrowing History</h2>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr><th>Req ID</th><th>Book</th><th>Requested</th><th>Borrowed</th><th>Returned</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            {% for req in history_records %}
+              <tr>
+                <td class="tabular">#{{ req.request_id }}</td>
+                <td><a href="{{ url_for('book_details', book_id=req.book_id) }}" style="font-weight: 600; color: var(--navy);">{{ req.title }}</a></td>
+                <td class="tabular">{{ req.request_date }}</td>
+                <td class="tabular">{{ req.borrow_date or '—' }}</td>
+                <td class="tabular">{{ req.return_date or '—' }}</td>
+                <td><span class="status-text status-{{ req.status|lower }}">{{ req.status }}</span></td>
+              </tr>
+            {% else %}
+              <tr><td colspan="6" style="text-align: center; padding: 1.4rem; color: var(--ink-muted);">No completed returns or past requests yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+{% endblock %}

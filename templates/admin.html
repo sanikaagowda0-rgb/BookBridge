@@ -1,0 +1,398 @@
+{% extends "base.html" %}
+{% block title %}Librarian Console — BookBridge{% endblock %}
+
+{% block content %}
+  <section class="page-header">
+    <div class="container">
+      <div class="section-header-row" style="margin-bottom: 0;">
+        <div>
+          <p class="section-kicker">Librarian Console · {{ current_librarian.staff_id }}</p>
+          <h1>College Library Management</h1>
+          <p>Signed in as {{ current_librarian.full_name }} ({{ current_librarian.email }})</p>
+        </div>
+        <a href="{{ url_for('explore') }}" class="btn btn-secondary btn-sm">View Public Catalog</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <div class="kpi-grid-5">
+        <div class="kpi-card">
+          <div class="kpi-label">Registered Books</div>
+          <div class="kpi-num">{{ stats.total_books }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Available Copies</div>
+          <div class="kpi-num">{{ stats.available_copies }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Borrowed Copies</div>
+          <div class="kpi-num">{{ stats.borrowed_copies }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Pending Requests</div>
+          <div class="kpi-num">{{ stats.pending_requests }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Overdue Books</div>
+          <div class="kpi-num" style="color: {{ 'var(--status-err)' if stats.overdue_books > 0 else 'var(--navy)' }};">{{ stats.overdue_books }}</div>
+        </div>
+      </div>
+
+      <nav class="admin-tabs" aria-label="Librarian tabs">
+        <a href="{{ url_for('librarian_dashboard', tab='requests') }}" class="admin-tab {{ 'active' if tab == 'requests' else '' }}">Borrow Requests ({{ borrow_requests|length }})</a>
+        <a href="{{ url_for('librarian_dashboard', tab='books') }}" class="admin-tab {{ 'active' if tab == 'books' else '' }}">Inventory &amp; Books ({{ books|length }})</a>
+        <a href="{{ url_for('librarian_dashboard', tab='history') }}" class="admin-tab {{ 'active' if tab == 'history' else '' }}">Transaction History</a>
+        <a href="{{ url_for('librarian_dashboard', tab='students') }}" class="admin-tab {{ 'active' if tab == 'students' else '' }}">Students ({{ students|length }})</a>
+        <a href="{{ url_for('librarian_dashboard', tab='settings') }}" class="admin-tab {{ 'active' if tab == 'settings' else '' }}">Collection Info</a>
+      </nav>
+
+      {% if tab == 'requests' %}
+        <div class="status-filter-row">
+          <a href="{{ url_for('librarian_dashboard', tab='requests') }}" class="{{ 'active' if not status_filter else '' }}">All</a>
+          {% for st in ['Pending', 'Approved', 'Borrowed', 'Overdue', 'Returned', 'Rejected'] %}
+            <a href="{{ url_for('librarian_dashboard', tab='requests', status=st) }}" class="{{ 'active' if status_filter == st else '' }}">{{ st }}</a>
+          {% endfor %}
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Student</th>
+                <th>Book &amp; Shelf</th>
+                <th>Copies (A/R/B/T)</th>
+                <th>Dates</th>
+                <th>Status</th>
+                <th>Librarian Desk Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for req in borrow_requests %}
+                <tr>
+                  <td class="tabular">#{{ req.request_id }}</td>
+                  <td>
+                    <div style="font-weight: 600;">{{ req.student_name }}</div>
+                    <div class="tabular" style="font-size: 0.78rem; color: var(--navy);">{{ req.usn }}</div>
+                    <div style="font-size: 0.76rem; color: var(--ink-muted);">{{ req.student_email }}</div>
+                  </td>
+                  <td>
+                    <div style="font-weight: 600;">{{ req.title }}</div>
+                    <div class="shelf-code">Shelf {{ req.shelf_location }}</div>
+                    {% if req.notes %}
+                      <div style="font-size: 0.76rem; color: var(--ink-muted); margin-top: 0.2rem;">Note: {{ req.notes }}</div>
+                    {% endif %}
+                  </td>
+                  <td class="tabular">{{ req.available_copies }}/{{ req.reserved_copies }}/{{ req.borrowed_copies }}/{{ req.total_copies }}</td>
+                  <td class="tabular" style="font-size: 0.8rem;">
+                    <div>Req: {{ req.request_date }}</div>
+                    {% if req.borrow_date %}<div>Out: {{ req.borrow_date }}</div>{% endif %}
+                    {% if req.due_date %}<div style="{% if req.status == 'Overdue' %}color: var(--status-err); font-weight: 700;{% endif %}">Due: {{ req.due_date }}</div>{% endif %}
+                    {% if req.return_date %}<div>Ret: {{ req.return_date }}</div>{% endif %}
+                  </td>
+                  <td><span class="status-text status-{{ req.status|lower }}">{{ req.status }}</span></td>
+                  <td>
+                    {% if req.status == 'Pending' %}
+                      <div class="desk-action-box">
+                        <form method="post" action="{{ url_for('librarian_update_request', request_id=req.request_id) }}">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="hidden" name="action" value="approve">
+                          <input type="text" name="librarian_notes" class="desk-note-input" placeholder="Pickup note (optional)" style="margin-bottom: 0.35rem;">
+                          <div style="display: flex; gap: 0.35rem;">
+                            <button type="submit" class="btn btn-primary btn-sm" {% if req.available_copies <= 0 %}disabled title="No copies available"{% endif %}>Approve &amp; Reserve</button>
+                          </div>
+                        </form>
+                        <form method="post" action="{{ url_for('librarian_update_request', request_id=req.request_id) }}">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="hidden" name="action" value="reject">
+                          <button type="submit" class="btn btn-danger btn-sm">Reject</button>
+                        </form>
+                      </div>
+
+                    {% elif req.status == 'Approved' %}
+                      <div class="desk-action-box">
+                        <form method="post" action="{{ url_for('librarian_update_request', request_id=req.request_id) }}">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="hidden" name="action" value="handover">
+                          <div class="desk-inline-fields" style="margin-bottom: 0.3rem;">
+                            <div>
+                              <label>Borrow Date</label>
+                              <input type="date" name="borrow_date" value="{{ today_iso }}" required>
+                            </div>
+                            <div>
+                              <label>Return Due</label>
+                              <input type="date" name="due_date" value="{{ default_due }}" required>
+                            </div>
+                          </div>
+                          <label class="desk-check-label" style="margin-bottom: 0.3rem;">
+                            <input type="checkbox" required> Student ID verified at counter
+                          </label>
+                          <div style="display: flex; gap: 0.35rem;">
+                            <button type="submit" class="btn btn-primary btn-sm">Confirm Handover</button>
+                          </div>
+                        </form>
+                        <form method="post" action="{{ url_for('librarian_update_request', request_id=req.request_id) }}">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="hidden" name="action" value="reject">
+                          <button type="submit" class="btn btn-ghost btn-sm">Cancel Hold</button>
+                        </form>
+                      </div>
+
+                    {% elif req.status in ('Borrowed', 'Overdue') %}
+                      <div class="desk-action-box">
+                        <form method="post" action="{{ url_for('librarian_update_request', request_id=req.request_id) }}">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="hidden" name="action" value="return">
+                          <div style="margin-bottom: 0.3rem;">
+                            <label style="display: block; font-size: 0.68rem; color: var(--ink-light);">Return Date</label>
+                            <input type="date" name="return_date" value="{{ today_iso }}" class="desk-note-input" required>
+                          </div>
+                          <input type="text" name="librarian_notes" class="desk-note-input" placeholder="Condition note (optional)" style="margin-bottom: 0.35rem;">
+                          <button type="submit" class="btn btn-secondary btn-sm">Mark Returned</button>
+                        </form>
+                      </div>
+
+                    {% else %}
+                      <span style="font-size: 0.8rem; color: var(--ink-light);">{{ req.librarian_notes or 'Closed' }}</span>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% else %}
+                <tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--ink-muted);">No matching borrowing requests.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+      {% elif tab == 'books' %}
+        <div class="admin-books-layout">
+          <div class="form-panel">
+            <h2 style="font-size: 1.25rem;">{{ 'Edit Book & Inventory' if edit_book else 'Add New Physical Book' }}</h2>
+            <p class="form-lead" style="margin-bottom: 1rem;">
+              {{ 'Update book details, total physical copies, and shelf location.' if edit_book else 'Register a new CSE book with physical copy quantity and shelf number.' }}
+            </p>
+
+            <form method="post" action="{{ url_for('librarian_edit_book', book_id=edit_book.book_id) if edit_book else url_for('librarian_add_book') }}" enctype="multipart/form-data">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+              <div class="form-group">
+                <label for="title">Book Title</label>
+                <input type="text" id="title" name="title" value="{{ edit_book.title if edit_book else '' }}" required>
+              </div>
+
+              <div class="form-group">
+                <label for="author">Author</label>
+                <input type="text" id="author" name="author" value="{{ edit_book.author if edit_book else '' }}" required>
+              </div>
+
+              <div class="form-group">
+                <label for="category">Category</label>
+                <select id="category" name="category" required>
+                  {% for cat in categories %}
+                    <option value="{{ cat }}" {% if edit_book and edit_book.category == cat %}selected{% endif %}>{{ cat }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+
+              <div class="form-grid">
+                <div class="form-group">
+                  <label for="total_copies">Total Physical Copies</label>
+                  <input type="number" id="total_copies" name="total_copies" min="0" value="{{ edit_book.total_copies if edit_book else 3 }}" required>
+                </div>
+                <div class="form-group">
+                  <label for="shelf_location">Shelf / Location Code</label>
+                  <input type="text" id="shelf_location" name="shelf_location" value="{{ edit_book.shelf_location if edit_book else 'CSE-A1' }}" placeholder="CSE-DSA-204" required>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="form-group">
+                  <label for="publisher">Publisher</label>
+                  <input type="text" id="publisher" name="publisher" value="{{ edit_book.publisher if edit_book else '' }}" placeholder="e.g. Pearson">
+                </div>
+                <div class="form-group">
+                  <label for="publication_year">Year</label>
+                  <input type="number" id="publication_year" name="publication_year" min="1900" max="2030" value="{{ edit_book.publication_year if edit_book and edit_book.publication_year else '' }}">
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="isbn">ISBN</label>
+                <input type="text" id="isbn" name="isbn" value="{{ edit_book.isbn if edit_book and edit_book.isbn else '' }}" placeholder="978-...">
+              </div>
+
+              <div class="form-group">
+                <label for="description">Description</label>
+                <textarea id="description" name="description" required>{{ edit_book.description if edit_book else '' }}</textarea>
+              </div>
+
+              <div class="form-group">
+                <label for="cover_image">Cover Image (optional)</label>
+                <input type="file" id="cover_image" name="cover_image" accept=".png,.jpg,.jpeg,.webp" data-preview-target="adminCoverPreview">
+                <img id="adminCoverPreview" class="cover-preview" alt="Book cover preview" {% if edit_book and edit_book.cover_image %}src="{{ cover_url_for(edit_book.cover_image) }}"{% else %}hidden{% endif %}>
+              </div>
+
+              <div class="form-group" style="flex-direction: row; align-items: center; gap: 0.5rem;">
+                <input type="checkbox" id="is_featured" name="is_featured" value="1" {% if edit_book and edit_book.is_featured %}checked{% endif %} style="min-height: auto;">
+                <label for="is_featured" style="margin: 0; font-weight: 500;">Show in Featured Books on homepage</label>
+              </div>
+
+              <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                <button type="submit" class="btn btn-primary">{{ 'Save Changes' if edit_book else 'Add Book' }}</button>
+                {% if edit_book %}
+                  <a href="{{ url_for('librarian_dashboard', tab='books') }}" class="btn btn-ghost">Cancel</a>
+                {% endif %}
+              </div>
+            </form>
+          </div>
+
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Title &amp; Author</th>
+                  <th>Avail / Res / Brw</th>
+                  <th>Qty &amp; Shelf Update</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for book in books %}
+                  <tr>
+                    <td>
+                      <div style="font-weight: 600;">{{ book.title }}</div>
+                      <div style="font-size: 0.78rem; color: var(--ink-muted);">{{ book.author }} · {{ book.category }}</div>
+                    </td>
+                    <td class="tabular" style="font-size: 0.84rem;">
+                      <strong style="color: {{ 'var(--status-ok)' if book.available_copies > 0 else 'var(--status-err)' }};">{{ book.available_copies }}</strong> / {{ book.reserved_copies }} / {{ book.borrowed_copies }}
+                    </td>
+                    <td>
+                      <form method="post" action="{{ url_for('librarian_update_inventory', book_id=book.book_id) }}" style="display: flex; gap: 0.35rem; align-items: center;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="number" name="total_copies" value="{{ book.total_copies }}" min="{{ book.reserved_copies + book.borrowed_copies }}" style="width: 60px; min-height: 32px; padding: 0.2rem 0.35rem; border: 1px solid var(--border-strong); border-radius: 4px; font-size: 0.82rem;" aria-label="Total copies for {{ book.title }}">
+                        <input type="text" name="shelf_location" value="{{ book.shelf_location }}" style="width: 108px; min-height: 32px; padding: 0.2rem 0.35rem; border: 1px solid var(--border-strong); border-radius: 4px; font-size: 0.78rem; font-family: var(--font-mono);" aria-label="Shelf location for {{ book.title }}">
+                        <button type="submit" class="btn btn-ghost btn-sm" style="min-height: 32px; padding: 0.2rem 0.5rem;">Save</button>
+                      </form>
+                    </td>
+                    <td>
+                      <div class="table-actions">
+                        <a href="{{ url_for('librarian_dashboard', tab='books', edit_book=book.book_id) }}" class="btn btn-secondary btn-sm">Edit</a>
+                        <form method="post" action="{{ url_for('librarian_delete_book', book_id=book.book_id) }}" data-confirm="Delete '{{ book.title }}' from inventory?" data-confirm-title="Delete Book">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                        </form>
+                      </div>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+      {% elif tab == 'history' %}
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr><th>Tx ID</th><th>Action</th><th>Book</th><th>Student</th><th>Borrow / Due / Return</th><th>Handled By</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              {% for tx in transactions %}
+                <tr>
+                  <td class="tabular">#{{ tx.transaction_id }}</td>
+                  <td><strong style="color: var(--navy);">{{ tx.action_type }}</strong><div class="tabular" style="font-size: 0.74rem; color: var(--ink-light);">{{ tx.created_at[:16] }}</div></td>
+                  <td><strong>{{ tx.title }}</strong><div class="shelf-code">{{ tx.shelf_location }}</div></td>
+                  <td>{{ tx.student_name or '—' }}{% if tx.student_usn %}<div class="tabular" style="font-size: 0.76rem; color: var(--ink-muted);">{{ tx.student_usn }}</div>{% endif %}</td>
+                  <td class="tabular" style="font-size: 0.78rem;">
+                    {% if tx.borrow_date %}Out: {{ tx.borrow_date }}<br>{% endif %}
+                    {% if tx.due_date %}Due: {{ tx.due_date }}<br>{% endif %}
+                    {% if tx.return_date %}Ret: {{ tx.return_date }}{% endif %}
+                    {% if not tx.borrow_date and not tx.due_date and not tx.return_date %}—{% endif %}
+                  </td>
+                  <td>{{ tx.librarian_name or 'System / Student' }}</td>
+                  <td style="font-size: 0.82rem; color: var(--ink-muted);">{{ tx.notes }}</td>
+                </tr>
+              {% else %}
+                <tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--ink-muted);">No transactions recorded yet.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+      {% elif tab == 'students' %}
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr><th>Student Name</th><th>USN</th><th>Email</th><th>Dept / Sem</th><th>Requests</th><th>Active Loans</th></tr>
+            </thead>
+            <tbody>
+              {% for s in students %}
+                <tr>
+                  <td style="font-weight: 600;">{{ s.full_name }}</td>
+                  <td class="tabular">{{ s.usn }}</td>
+                  <td>{{ s.email }}</td>
+                  <td>{{ s.department }} · {{ s.semester }}</td>
+                  <td class="tabular">{{ s.request_count }}</td>
+                  <td class="tabular">{{ s.active_loans }}</td>
+                </tr>
+              {% else %}
+                <tr><td colspan="6" style="text-align: center; padding: 2rem; color: var(--ink-muted);">No students registered yet.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+      {% elif tab == 'settings' %}
+        <div class="form-panel" style="max-width: 760px;">
+          <h2 style="font-size: 1.25rem;">Library Collection &amp; Counter Information</h2>
+          <p class="form-lead" style="margin-bottom: 1.25rem;">Updates here appear immediately on the Homepage, About page, Book Details, and Student Dashboard.</p>
+
+          <form method="post" action="{{ url_for('librarian_update_settings') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <div class="form-group">
+              <label for="banner_text">Library Connection Notice</label>
+              <textarea id="banner_text" name="banner_text" required>{{ library_info.banner_text }}</textarea>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-group">
+                <label for="counter_location">Designated Counter / Location</label>
+                <input type="text" id="counter_location" name="counter_location" value="{{ library_info.counter_location }}" required>
+              </div>
+              <div class="form-group">
+                <label for="opening_hours">Opening Hours</label>
+                <input type="text" id="opening_hours" name="opening_hours" value="{{ library_info.opening_hours }}" required>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-group">
+                <label for="contact_email">Library Desk Email</label>
+                <input type="email" id="contact_email" name="contact_email" value="{{ library_info.contact_email }}" required>
+              </div>
+              <div class="form-group">
+                <label for="loan_duration_days">Standard Loan Duration (days)</label>
+                <input type="number" id="loan_duration_days" name="loan_duration_days" min="1" max="90" value="{{ library_info.loan_duration_days }}" required>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="collection_instructions">Collection Instructions</label>
+              <textarea id="collection_instructions" name="collection_instructions" required>{{ library_info.collection_instructions }}</textarea>
+            </div>
+
+            <div class="form-group">
+              <label for="return_instructions">Return Instructions</label>
+              <textarea id="return_instructions" name="return_instructions" required>{{ library_info.return_instructions }}</textarea>
+            </div>
+
+            <button type="submit" class="btn btn-primary">Save Library Collection Information</button>
+          </form>
+        </div>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

@@ -1,0 +1,15 @@
+{
+  "name": "bookbridge",
+  "version": "1.0.0",
+  "description": "BookBridge | Digital Library",
+  "type": "module",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js && node --check static/js/script.js && python3 -m py_compile app.py preview_db.py backend/__init__.py backend/config.py backend/auth.py backend/database.py",
+    "lint": "node --check server.js && node --check static/js/script.js && python3 -m py_compile app.py preview_db.py backend/__init__.py backend/config.py backend/auth.py backend/database.py"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}

@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Request {{ book.title }} — BookBridge{% endblock %}
+
+{% block content %}
+  {% set img_url = cover_url_for(book.cover_image) %}
+  {% set pal = cover_palette(book.title) %}
+
+  <div class="form-wrap">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="{{ url_for('explore') }}">Explore Books</a>
+      <span aria-hidden="true">/</span>
+      <a href="{{ url_for('book_details', book_id=book.book_id) }}">{{ book.title }}</a>
+      <span aria-hidden="true">/</span>
+      <span>Request Borrowing</span>
+    </nav>
+
+    <div class="form-panel">
+      <p class="section-kicker">Step 2 · Submit Borrowing Request</p>
+      <h1 style="font-size: 1.65rem;">Request Physical Book Copy</h1>
+      <p class="form-lead">Your request is sent to the librarian with status <strong>Pending</strong>. The book is only reserved after approval and handed over physically at the college library counter.</p>
+
+      <div class="book-mini-banner">
+        <div class="mini-cover">
+          {% if img_url %}
+            <img src="{{ img_url }}" alt="{{ book.title }}" referrerpolicy="no-referrer">
+          {% else %}
+            <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }}; padding: 0.4rem;">
+              <span class="cloth-title" style="font-size: 0.58rem;">{{ book.title }}</span>
+            </div>
+          {% endif %}
+        </div>
+        <div>
+          <div style="font-weight: 700; color: var(--navy);">{{ book.title }}</div>
+          <div style="font-size: 0.86rem; color: var(--ink-muted);">{{ book.author }} · {{ book.category }}</div>
+          <div style="font-size: 0.82rem; margin-top: 0.15rem;">
+            <span class="tabular" style="font-weight: 600; color: {{ 'var(--status-ok)' if book.available_copies > 0 else 'var(--status-err)' }};">{{ book.available_copies }}/{{ book.total_copies }} copies available</span>
+            · <span class="shelf-code">Shelf {{ book.shelf_location }}</span>
+          </div>
+        </div>
+      </div>
+
+      {% if book.available_copies <= 0 %}
+        <div class="flash-item flash-error" style="margin-bottom: 1.25rem;">
+          <span>All physical copies are currently reserved or borrowed.</span>
+        </div>
+        <a href="{{ url_for('explore') }}" class="btn btn-secondary btn-block">Browse Available Books</a>
+      {% else %}
+        <div class="notice-bar">
+          <strong>Requesting as:</strong> {{ current_student.full_name }} ({{ current_student.usn }}) · {{ current_student.email }}<br>
+          <strong>Pickup Desk:</strong> {{ library_info.counter_location }} · {{ library_info.opening_hours }}
+        </div>
+
+        <form method="post" action="{{ url_for('borrow_book', book_id=book.book_id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+          <div class="form-group">
+            <label for="notes">Notes for the Librarian (optional)</label>
+            <textarea id="notes" name="notes" placeholder="e.g. Need for OS lab midterm; will visit Counter 2 tomorrow morning...">{{ form.get('notes', '') }}</textarea>
+          </div>
+
+          <div style="display: flex; gap: 0.65rem; flex-wrap: wrap; margin-top: 0.5rem;">
+            <button type="submit" class="btn btn-primary" style="flex: 1;">Submit Borrowing Request</button>
+            <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="btn btn-ghost">Cancel</a>
+          </div>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+{% endblock %}

@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}About — BookBridge{% endblock %}
+
+{% block content %}
+  <section class="page-header">
+    <div class="container">
+      <p class="section-kicker">About BookBridge</p>
+      <h1>Connecting CSE Students to the Physical College Library</h1>
+      <p>Discover and reserve textbooks online, then collect and return physical copies at the library counter.</p>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <div class="collection-banner">
+        <p>{{ library_info.banner_text }}</p>
+      </div>
+
+      <div class="about-split">
+        <div>
+          <h2 class="section-heading" style="margin-bottom: 0.75rem;">Why BookBridge?</h2>
+          <p style="color: var(--ink-muted); margin-bottom: 1rem;">
+            BookBridge replaces manual paper registers with an accurate, transaction-safe SQLite inventory connected directly to the CSE department's physical library desk. Students always know how many copies sit on each shelf, and librarians control every approval, physical handover, and return.
+          </p>
+          <p style="color: var(--ink-muted); margin-bottom: 1.4rem;">
+            <strong>Note:</strong> Books are never distributed as PDFs or online downloads. Every borrowing requires in-person verification at <strong>{{ library_info.counter_location }}</strong>.
+          </p>
+          <a href="{{ url_for('explore') }}" class="btn btn-primary">Explore the Catalog</a>
+        </div>
+
+        <div class="kpi-grid" style="grid-template-columns: 1fr 1fr; margin-bottom: 0;">
+          <div class="kpi-card"><div class="kpi-label">Registered Books</div><div class="kpi-num">{{ stats.total_books }}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Physical Copies</div><div class="kpi-num">{{ stats.total_copies }}</div></div>
+          <div class="kpi-card"><div class="kpi-label">CSE Categories</div><div class="kpi-num">{{ stats.total_categories }}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Registered Students</div><div class="kpi-num">{{ stats.total_students }}</div></div>
+        </div>
+      </div>
+
+      <div class="collection-cards" style="margin-top: 2.5rem;">
+        <div class="collection-card">
+          <h3>Opening Hours</h3>
+          <p>{{ library_info.opening_hours }}</p>
+          <p style="margin-top: 0.4rem;">{{ library_info.counter_location }}</p>
+        </div>
+        <div class="collection-card">
+          <h3>Collection Instructions</h3>
+          <p>{{ library_info.collection_instructions }}</p>
+        </div>
+        <div class="collection-card">
+          <h3>Return Instructions</h3>
+          <p>{{ library_info.return_instructions }}</p>
+        </div>
+      </div>
+    </div>
+  </section>
+{% endblock %}

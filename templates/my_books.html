@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}My Books — BookBridge{% endblock %}
+
+{% block content %}
+  <section class="page-header">
+    <div class="container">
+      <div class="section-header-row" style="margin-bottom: 0;">
+        <div>
+          <p class="section-kicker">Track Requests</p>
+          <h1>My Books</h1>
+          <p>Sign in to your student account for the full dashboard, or look up requests by student email below.</p>
+        </div>
+        <a href="{{ url_for('student_login') }}" class="btn btn-primary btn-sm">Student Login</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <form method="get" action="{{ url_for('my_books') }}" class="form-panel" style="max-width: 680px; margin-bottom: 2.25rem; padding: 1.4rem 1.5rem;">
+        <label for="myBooksEmail" style="display: block; font-size: 0.88rem; font-weight: 600; color: var(--navy); margin-bottom: 0.45rem;">Student Email Address</label>
+        <div style="display: flex; gap: 0.65rem; flex-wrap: wrap;">
+          <input type="email" id="myBooksEmail" name="email" value="{{ email }}" placeholder="e.g. ananya.rao@cse.edu" required style="flex: 1; min-width: 220px; min-height: 42px; padding: 0.55rem 0.85rem; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);">
+          <button type="submit" class="btn btn-primary">Look Up Requests</button>
+        </div>
+      </form>
+
+      {% if searched %}
+        {% if requests_list %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Book</th><th>Shelf</th><th>Requested</th><th>Borrowed</th><th>Due Date</th><th>Returned</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {% for req in requests_list %}
+                  <tr>
+                    <td class="tabular">#{{ req.request_id }}</td>
+                    <td><a href="{{ url_for('book_details', book_id=req.book_id) }}" style="font-weight: 600; color: var(--navy);">{{ req.title }}</a></td>
+                    <td class="shelf-code">{{ req.shelf_location }}</td>
+                    <td class="tabular">{{ req.request_date }}</td>
+                    <td class="tabular">{{ req.borrow_date or '—' }}</td>
+                    <td class="tabular">{{ req.due_date or '—' }}</td>
+                    <td class="tabular">{{ req.return_date or '—' }}</td>
+                    <td><span class="status-text status-{{ req.status|lower }}">{{ req.status }}</span></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="empty-state">
+            <h3>No borrowing requests found</h3>
+            <p>No requests linked to <strong>{{ email }}</strong>.</p>
+            <a href="{{ url_for('explore') }}" class="btn btn-primary btn-sm">Explore Books</a>
+          </div>
+        {% endif %}
+      {% else %}
+        <div class="empty-state" style="text-align: left; max-width: 680px;">
+          <h3>Full Student Dashboard Available</h3>
+          <p style="margin-left: 0;">Register or sign in to submit requests, track pickup approvals, view overdue alerts, and see your borrowing history. To preview live seeded records right away, search <span class="tabular">ananya.rao@cse.edu</span> or <span class="tabular">karthik.menon@cse.edu</span>.</p>
+          <a href="{{ url_for('student_register') }}" class="btn btn-secondary btn-sm">Register Student Account</a>
+        </div>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}
