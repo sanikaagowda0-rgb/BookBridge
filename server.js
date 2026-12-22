@@ -1,693 +1,1412 @@
-/**
- * AI Studio Preview Bridge (Port 3000)
- *
- * The primary BookBridge backend is Python + Flask + SQLite (app.py + backend/).
- * Because Flask is not preinstalled in this preview container, server.js serves
- * the exact same static/ assets and reads/writes database/library.db via preview_db.py.
- */
-
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
-import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import express from 'express';
+import multer from 'multer';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+const UPLOAD_ROOT = path.resolve(__dirname, 'uploads');
+fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
-const HOST = '0.0.0.0';
-
-const CATEGORIES = [
-  'C Programming',
-  'Python Programming',
-  'Java Programming',
-  'Data Structures and Algorithms',
-  'Database Management Systems',
-  'Operating Systems',
-  'Computer Networks',
-  'Computer Organization and Architecture',
-  'Software Engineering',
-  'Web Development',
-  'Artificial Intelligence and Machine Learning',
-  'Interview and Placement Preparation',
-];
-const PALETTES = [
-  ['#0F294A', '#E2EEFA'],
-  ['#163A63', '#DCEBFA'],
-  ['#1E3A5F', '#EFF6FF'],
-  ['#234E70', '#E6F1FA'],
-  ['#1B314C', '#DBEAFE'],
-  ['#122B46', '#E0F2FE'],
-];
-
-const SESSION_SECRET = process.env.SECRET_KEY || crypto.randomBytes(32).toString('hex');
-const sessions = new Map();
-
 app.set('trust proxy', 1);
-app.use(express.urlencoded({ extended: true }));
-app.use(express.json());
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+app.use(express.json({ limit: '1mb' }));
+
+const ALLOWED_EXT = new Set(['png', 'jpg', 'jpeg', 'webp']);
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').slice(1).toLowerCase();
+    if (!ALLOWED_EXT.has(ext)) {
+      return cb(new Error('Only PNG, JPG, JPEG, or WEBP images are allowed.'));
+    }
+    cb(null, true);
+  },
+});
+
+app.use('/static', express.static(path.join(__dirname, 'static')));
+app.get('/uploads/:filename', (req, res) => {
+  const safeName = path.basename(String(req.params.filename || ''));
+  const target = path.resolve(UPLOAD_ROOT, safeName);
+  if (!target.startsWith(UPLOAD_ROOT + path.sep) || !fs.existsSync(target)) {
+    return res.status(404).send('Not found');
+  }
+  return res.sendFile(target);
+});
+
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
-app.use('/static', express.static(path.join(__dirname, 'static')));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-function dbCall(payload) {
+const sessions = new Map();
+const SESSION_COOKIE = 'bb_session';
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+function setSessionCookie(res, sid, req) {
+  const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const flags = [
+    `${SESSION_COOKIE}=${encodeURIComponent(sid)}`,
+    'Path=/',
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure', 'Partitioned'] : []),
+  ];
+  res.setHeader('Set-Cookie', flags.join('; '));
+}
+
+function clearSessionCookie(res, req) {
+  const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const flags = [
+    `${SESSION_COOKIE}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure', 'Partitioned'] : []),
+  ];
+  res.setHeader('Set-Cookie', flags.join('; '));
+}
+
+function getSession(req, res) {
+  const cookies = parseCookies(req);
+  let sid = cookies[SESSION_COOKIE];
+  if (!sid || !sessions.has(sid)) {
+    sid = crypto.randomBytes(24).toString('hex');
+    sessions.set(sid, { user_id: null, csrf_token: crypto.randomBytes(24).toString('hex'), flashes: [] });
+    setSessionCookie(res, sid, req);
+  }
+  return { sid, data: sessions.get(sid) };
+}
+
+function rotateSession(res, req, userId) {
+  const old = parseCookies(req)[SESSION_COOKIE];
+  if (old) sessions.delete(old);
+  const sid = crypto.randomBytes(24).toString('hex');
+  const data = { user_id: userId, csrf_token: crypto.randomBytes(24).toString('hex'), flashes: [] };
+  sessions.set(sid, data);
+  setSessionCookie(res, sid, req);
+  return data;
+}
+
+function flash(sess, message, category = 'success') {
+  sess.flashes.push({ message, category });
+}
+
+function popFlashes(sess) {
+  const list = sess.flashes.slice();
+  sess.flashes = [];
+  return list;
+}
+
+function verifyCsrf(req, sess) {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host;
+      const reqHost = req.headers['x-forwarded-host'] || req.headers.host || '';
+      if (originHost && reqHost && originHost !== reqHost) return false;
+    } catch {
+      return false;
+    }
+  }
+  const sent = String((req.body && req.body.csrf_token) || req.headers['x-csrf-token'] || '');
+  const expected = String(sess.csrf_token || '');
+  if (!sent || !expected || sent.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sent), Buffer.from(expected));
+}
+
+function runBridge(action, payload = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile('python3', [path.join(__dirname, 'preview_db.py')], { cwd: __dirname, maxBuffer: 5 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile('python3', ['preview_db.py', action], { cwd: __dirname, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(stderr || err.message));
-      try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (parseErr) {
+        reject(new Error(`Invalid bridge JSON: ${parseErr.message}`));
+      }
     });
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
   });
 }
 
-function esc(v) {
-  return String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+function esc(val) {
+  return String(val ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function statusSlug(val) {
+  return String(val || '').toLowerCase().replaceAll(' ', '-');
 }
 
 function safeNext(target, fallback) {
   const s = String(target || '');
-  return s.startsWith('/') && !s.startsWith('//') && !s.includes('\\') ? s : fallback;
+  if (s.startsWith('/') && !s.startsWith('//') && !s.includes('\\')) return s;
+  return fallback;
 }
 
-function coverUrl(p) {
-  const c = String(p || '').trim().replace(/^\/+/, '');
-  return c.startsWith('static/') || c.startsWith('uploads/') ? `/${c}` : '';
-}
-
-function palette(title) {
-  let s = 0;
-  for (const ch of String(title || 'BookBridge')) s += ch.charCodeAt(0);
-  const [bg, ink] = PALETTES[s % PALETTES.length];
-  return { bg, ink };
-}
-
-function parseCookies(h = '') {
-  const out = {};
-  for (const part of h.split(';')) {
-    const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+function renderCoverHtml(title, author, category, coverUrl, bg = '#1B4332', ink = '#F4EFE2', lazy = true) {
+  if (coverUrl) {
+    return `<img src="${esc(coverUrl)}" alt="${esc(title)} cover"${lazy ? ' loading="lazy"' : ''}>`;
   }
-  return out;
-}
-
-function sign(sid) {
-  return `${sid}.${crypto.createHmac('sha256', SESSION_SECRET).update(sid).digest('hex')}`;
-}
-
-function verify(raw) {
-  if (!raw || !raw.includes('.')) return null;
-  const [sid, sig] = raw.split('.', 2);
-  const exp = crypto.createHmac('sha256', SESSION_SECRET).update(sid).digest('hex');
-  return sig.length === exp.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp)) ? sid : null;
-}
-
-function getSession(req, res) {
-  const cookies = parseCookies(req.headers.cookie || '');
-  let sid = verify(cookies.bb_cse_session);
-  let sess = sid ? sessions.get(sid) : null;
-  if (!sess) {
-    sid = crypto.randomBytes(24).toString('hex');
-    sess = { csrf: crypto.randomBytes(24).toString('hex'), student_id: null, librarian_id: null, flashes: [] };
-    sessions.set(sid, sess);
-    res.setHeader('Set-Cookie', `bb_cse_session=${encodeURIComponent(sign(sid))}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`);
-  }
-  return { sid, sess };
-}
-
-function addFlash(sess, msg, category = 'success') { sess.flashes.push({ msg, category }); }
-
-async function loadCtx(req, res) {
-  const { sid, sess } = getSession(req, res);
-  const data = await dbCall({ action: 'get_context', student_id: sess.student_id, librarian_id: sess.librarian_id });
-  if (sess.student_id && !data.student) sess.student_id = null;
-  if (sess.librarian_id && !data.librarian) sess.librarian_id = null;
-  return {
-    sid,
-    sess,
-    student: data.student,
-    librarian: data.librarian,
-    hasLibrarian: data.has_librarian,
-    info: data.library_info,
-    flashes: sess.flashes.splice(0),
-    path: req.path,
-  };
-}
-
-function coverHtml(img, title, author, category, large = false) {
-  const src = coverUrl(img);
-  if (src) return `<img src="${esc(src)}" alt="${esc(title)} cover" loading="lazy" referrerpolicy="no-referrer">`;
-  const { bg, ink } = palette(title);
-  return `<div class="book-cover-cloth" style="background-color:${bg};color:${ink};${large ? 'padding:1.9rem 1.6rem;' : ''}">
-    <span class="cloth-spine"></span><span class="cloth-cat">${esc(category)}</span>
-    <span class="cloth-title" style="${large ? 'font-size:1.65rem;' : ''}">${esc(title)}</span>
-    <span class="cloth-author" style="${large ? 'font-size:0.92rem;' : ''}">${esc(author)}</span>
+  return `<div class="book-cover-cloth" style="background-color:${esc(bg)};color:${esc(ink)};">
+    <span class="cloth-spine"></span>
+    <span class="cloth-cat">${esc(category)}</span>
+    <span class="cloth-title">${esc(title)}</span>
+    <span class="cloth-author">${esc(author)}</span>
   </div>`;
 }
 
-function cardHtml(b) {
-  const st = b.availability_status;
-  const avail = Number(b.available_copies ?? 0);
-  const total = Number(b.total_copies ?? avail);
-  return `<article class="book-card">
-    <a href="/books/${b.book_id}" class="book-cover-frame">${coverHtml(b.cover_image, b.title, b.author, b.category)}</a>
-    <div class="book-card-body">
-      <div class="book-meta-line"><span>${esc(b.category)}</span><span aria-hidden="true">·</span><span class="status-text status-${esc(st.toLowerCase())}">${esc(st)}</span></div>
-      <h3 class="book-card-title"><a href="/books/${b.book_id}">${esc(b.title)}</a></h3>
-      <p class="book-card-author">${esc(b.author)}</p>
-      <div class="copy-meta-line"><span class="tabular">${avail}/${total} copies available</span><span class="shelf-code">${esc(b.shelf_location || '')}</span></div>
-      <div class="book-card-actions">
-        <a href="/books/${b.book_id}" class="btn btn-secondary btn-sm">View Details</a>
-        ${avail > 0 ? `<a href="/books/${b.book_id}/borrow" class="btn btn-primary btn-sm">Request Book</a>` : `<span class="btn btn-ghost btn-sm" aria-disabled="true">No Copies</span>`}
-      </div>
-    </div>
-  </article>`;
+function renderBarChart(dataObj, wide = false) {
+  const entries = Object.entries(dataObj || {});
+  const maxVal = Math.max(...entries.map(([, v]) => Number(v) || 0), 1);
+  return `<div class="bar-chart">${entries
+    .map(([label, val]) => {
+      const pct = Math.round(((Number(val) || 0) / maxVal) * 100);
+      const slug = statusSlug(label);
+      return `<div class="bar-row${wide ? ' bar-row-wide' : ''}">
+        <span class="bar-label" title="${esc(label)}">${esc(label)}</span>
+        <div class="bar-track"><div class="bar-fill bar-fill-${esc(slug)}" style="width:${pct}%;"></div></div>
+        <span class="bar-val tabular">${esc(val)}</span>
+      </div>`;
+    })
+    .join('')}</div>`;
 }
 
-function page(ctx, title, body) {
-  const flashes = ctx.flashes.length ? `<div class="flash-stack" role="status">${ctx.flashes.map((f) => `<div class="flash-item flash-${esc(f.category)}"><span>${esc(f.msg)}</span><button type="button" class="flash-dismiss">&times;</button></div>`).join('')}</div>` : '';
-  let navRight = `<a href="/student/login" class="btn btn-secondary btn-sm">Student Login</a><a href="/librarian/login" class="btn btn-primary btn-sm">Librarian Login</a>`;
-  if (ctx.librarian) {
-    navRight = `<a href="/librarian" class="btn btn-primary btn-sm">Librarian Desk</a><form method="post" action="/librarian/logout"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><button type="submit" class="btn btn-ghost btn-sm">Logout</button></form>`;
-  } else if (ctx.student) {
-    navRight = `<a href="/student/dashboard" class="btn btn-secondary btn-sm">Student Dashboard</a><form method="post" action="/student/logout"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><button type="submit" class="btn btn-ghost btn-sm">Logout</button></form>`;
-  }
-  const myBooksHref = ctx.student ? '/student/dashboard' : '/my-books';
-  const mobileAuth = ctx.librarian
-    ? `<a href="/librarian" class="btn btn-primary btn-block" style="margin-bottom:0.5rem;">Librarian Desk</a><form method="post" action="/librarian/logout"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><button class="btn btn-secondary btn-block">Logout</button></form>`
-    : ctx.student
-      ? `<a href="/student/dashboard" class="btn btn-primary btn-block" style="margin-bottom:0.5rem;">Student Dashboard</a><form method="post" action="/student/logout"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><button class="btn btn-secondary btn-block">Logout</button></form>`
-      : `<a href="/student/login" class="btn btn-secondary btn-block" style="margin-bottom:0.5rem;">Student Login</a><a href="/librarian/login" class="btn btn-primary btn-block">Librarian Login</a>`;
-
-  return `<!DOCTYPE html><html lang="en"><head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="csrf-token" content="${esc(ctx.sess.csrf)}"><title>${esc(title)}</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css">
-  </head><body>
-    <header class="site-header"><nav class="navbar">
-      <a href="/" class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v18H4.5A2.5 2.5 0 0 0 2 23V5.5z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v18h7.5a2.5 2.5 0 0 1 2.5 2V5.5z"/></svg><span>BookBridge</span></a>
-      <ul class="nav-links">
-        <li><a href="/" class="${ctx.path === '/' ? 'active' : ''}">Home</a></li>
-        <li><a href="/explore" class="${ctx.path.startsWith('/explore') || ctx.path.startsWith('/books') ? 'active' : ''}">Explore Books</a></li>
-        <li><a href="/#collection-info">Library Counter</a></li>
-        <li><a href="${myBooksHref}" class="${ctx.path === '/my-books' || ctx.path.startsWith('/student/dashboard') ? 'active' : ''}">My Books</a></li>
-        <li><a href="/about" class="${ctx.path === '/about' ? 'active' : ''}">About</a></li>
-      </ul>
-      <div class="nav-actions">${navRight}</div>
-      <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Open menu" aria-expanded="false"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button>
-    </nav><div class="mobile-drawer" id="mobileDrawer">
-      <ul><li><a href="/">Home</a></li><li><a href="/explore">Explore Books</a></li><li><a href="/#collection-info">Library Counter</a></li><li><a href="${myBooksHref}">My Books</a></li><li><a href="/about">About</a></li></ul>
-      ${mobileAuth}
-    </div></header>
-    ${flashes}<main>${body}</main>
-    <footer class="site-footer"><div class="container"><div class="footer-grid">
-      <div class="footer-col"><a href="/" class="footer-brand">BookBridge</a><p>Connected directly to the college library. Students reserve CSE books online and collect or return physical copies at the designated counter.</p></div>
-      <div class="footer-col"><h4>Quick Links</h4><ul><li><a href="/">Home</a></li><li><a href="/explore">Explore Books</a></li><li><a href="/student/login">Student Login</a></li><li><a href="/student/register">Student Register</a></li><li><a href="/librarian/login">Librarian Login</a></li></ul></div>
-      <div class="footer-col"><h4>Popular Subjects</h4><ul>${CATEGORIES.slice(0, 5).map((c) => `<li><a href="/explore?category=${encodeURIComponent(c)}">${esc(c)}</a></li>`).join('')}</ul></div>
-      <div class="footer-col"><h4>Physical Library Desk</h4><p>${esc(ctx.info.counter_location)}</p><p>${esc(ctx.info.contact_email)}</p><p>${esc(ctx.info.opening_hours)}</p></div>
-    </div><div class="footer-bottom"><p>© ${new Date().getFullYear()} BookBridge — CSE Digital Library &amp; College Library Book Exchange System.</p><p>Built with Python, Flask &amp; SQLite</p></div></div></footer>
-    <div class="modal-backdrop" id="confirmModal"><div class="modal-dialog"><h3 id="confirmModalTitle">Confirm</h3><p id="confirmModalMessage">Are you sure?</p><div class="modal-actions"><button type="button" class="btn btn-ghost btn-sm" id="confirmModalCancel">Cancel</button><button type="button" class="btn btn-danger btn-sm" id="confirmModalAccept">Confirm</button></div></div></div>
-    <script src="/static/js/script.js"></script>
-  </body></html>`;
-}
-
-app.use((req, res, next) => {
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-    const { sess } = getSession(req, res);
-    const origin = req.headers.origin;
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
-    if (origin && host) {
-      try { if (new URL(origin).host !== host) return res.status(400).send('Invalid origin.'); } catch { return res.status(400).send('Invalid origin.'); }
-    }
-    const sent = String(req.body?.csrf_token || req.headers['x-csrf-token'] || '');
-    if (!sent || sent.length !== sess.csrf.length || !crypto.timingSafeEqual(Buffer.from(sent), Buffer.from(sess.csrf))) {
-      return res.status(400).send('Invalid form token. Please refresh and try again.');
-    }
-  }
-  next();
-});
-
-// ---------------------------------------------------------------------------
-// Public Routes
-// ---------------------------------------------------------------------------
-
-app.get('/', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const d = await dbCall({ action: 'home' });
-  const info = d.library_info;
-  res.send(page(ctx, 'BookBridge — CSE Digital Library & College Library Book Exchange', `
-    <section class="hero"><img src="/static/images/cse_hero_library.jpg" alt="Modern CSE college library" class="hero-media" referrerpolicy="no-referrer"><div class="hero-scrim"></div>
-      <div class="hero-content"><div class="hero-inner">
-        <p class="hero-eyebrow">BookBridge · Connected to the Physical College Library</p>
-        <h1>Your Gateway to Computer Science Knowledge.</h1>
-        <p class="hero-subtitle">Explore CSE textbooks, check live physical copy availability, reserve online, and collect or return books directly at the college library counter.</p>
-        <form method="get" action="/explore" class="hero-search"><input type="text" name="q" placeholder="Search by title, author, subject, or shelf (e.g. Algorithms, CSE-DSA-202)..."><button type="submit" class="btn btn-primary">Search</button></form>
-        <div class="hero-actions"><a href="/explore" class="btn btn-light">Explore Books</a>${ctx.student ? '<a href="/student/dashboard" class="btn hero-outline-btn">Student Dashboard</a>' : '<a href="/student/register" class="btn hero-outline-btn">Register as Student</a>'}</div>
-      </div></div>
-    </section>
-    <section class="stats-strip"><div class="container"><div class="stats-grid">
-      <div class="stat-cell"><div class="stat-value">${d.total_books}</div><div class="stat-label">Registered CSE Titles</div></div>
-      <div class="stat-cell"><div class="stat-value">${d.available_copies}</div><div class="stat-label">Physical Copies Available</div></div>
-      <div class="stat-cell"><div class="stat-value">${d.total_copies}</div><div class="stat-label">Total Library Copies</div></div>
-      <div class="stat-cell"><div class="stat-value">${CATEGORIES.length}</div><div class="stat-label">CSE Subject Categories</div></div>
-    </div></div></section>
-    <section class="section"><div class="container">
-      <div class="section-header-row"><div><p class="section-kicker">Recommended Reads</p><h2 class="section-heading">Featured Books</h2><p class="section-subtitle">Core textbooks and practical references stocked physically in our CSE department library.</p></div><a href="/explore" class="text-link">View all ${d.total_books} books &rarr;</a></div>
-      <div class="book-grid">${d.featured_books.map(cardHtml).join('')}</div>
-    </div></section>
-    <section class="section section-blue" id="collection-info"><div class="container">
-      <div class="section-header-row" style="margin-bottom:1.5rem;"><div><p class="section-kicker">Physical College Library</p><h2 class="section-heading">Library Collection &amp; Return Information</h2></div></div>
-      <div class="collection-banner"><p>${esc(info.banner_text)}</p></div>
-      <div class="collection-cards">
-        <div class="collection-card"><h3>Opening Hours &amp; Counter</h3><p><strong>${esc(info.counter_location)}</strong></p><p style="margin-top:0.35rem;">${esc(info.opening_hours)}</p><p style="margin-top:0.35rem;font-size:0.84rem;">Desk Email: ${esc(info.contact_email)} · Standard Loan: ${esc(info.loan_duration_days)} days</p></div>
-        <div class="collection-card"><h3>Collection Instructions</h3><p>${esc(info.collection_instructions)}</p></div>
-        <div class="collection-card"><h3>Return Instructions</h3><p>${esc(info.return_instructions)}</p></div>
-      </div>
-      <div class="workflow-steps">
-        <div class="workflow-step"><span class="workflow-num">01–02</span><h4>Search &amp; Request</h4><p>Find an available CSE book and submit a borrowing request online.</p></div>
-        <div class="workflow-step"><span class="workflow-num">03–04</span><h4>Librarian Review</h4><p>Librarian reviews inventory and approves (reserving 1 copy) or rejects.</p></div>
-        <div class="workflow-step"><span class="workflow-num">05</span><h4>Visit Counter</h4><p>Bring your College ID card to the designated CSE library counter.</p></div>
-        <div class="workflow-step"><span class="workflow-num">06–07</span><h4>Verify &amp; Handover</h4><p>Librarian verifies your ID, sets the return date, and hands over the book.</p></div>
-        <div class="workflow-step"><span class="workflow-num">08–10</span><h4>Return &amp; Restock</h4><p>Return physically to the desk; librarian marks Returned and copies update.</p></div>
-      </div>
-    </div></section>
-    <section class="section" id="categories"><div class="container">
-      <div class="section-header-row"><div><p class="section-kicker">Browse by Subject</p><h2 class="section-heading">Popular Categories</h2><p class="section-subtitle">Pick any Computer Science subject to jump straight to matching books.</p></div></div>
-      <div class="category-grid">${CATEGORIES.map((c) => `<a href="/explore?category=${encodeURIComponent(c)}" class="category-tile"><span class="category-name">${esc(c)}</span><span class="category-count">${d.category_counts[c] || 0} ${(d.category_counts[c] || 0) === 1 ? 'book' : 'books'}</span></a>`).join('')}</div>
-    </div></section>
-    <section class="section section-white"><div class="container">
-      <div class="section-header-row"><div><p class="section-kicker">Latest Additions</p><h2 class="section-heading">Recently Added Books</h2><p class="section-subtitle">The newest physical titles added to the BookBridge CSE catalog.</p></div><a href="/explore?sort=newest" class="text-link">See newest first &rarr;</a></div>
-      <div class="book-grid">${d.recent_books.map(cardHtml).join('')}</div>
-    </div></section>`));
-});
-
-app.get('/api/books', async (req, res) => {
-  const d = await dbCall({ action: 'list_books', q: req.query.q || '', category: req.query.category || '', availability: req.query.availability || '', sort: req.query.sort || 'az' });
-  res.json({ count: d.books.length, books: d.books.map((b) => { const p = palette(b.title); return { ...b, cover_url: coverUrl(b.cover_image), palette_bg: p.bg, palette_ink: p.ink, detail_url: `/books/${b.book_id}`, borrow_url: `/books/${b.book_id}/borrow` }; }) });
-});
-
-app.get('/explore', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const q = String(req.query.q || '').trim(), cat = String(req.query.category || '').trim(), avail = String(req.query.availability || '').trim(), sort = String(req.query.sort || 'az').trim();
-  const d = await dbCall({ action: 'list_books', q, category: cat, availability: avail, sort });
-  res.send(page(ctx, 'Explore Books — BookBridge', `
-    <section class="page-header"><div class="container"><p class="section-kicker">Physical Library Catalog</p><h1>Explore Books</h1><p>Search by title, author, subject, or shelf number. Check live physical copy availability before submitting a request.</p></div></section>
-    <section class="section"><div class="container">
-      <form id="exploreFilterForm" method="get" action="/explore" class="filter-bar">
-        <div class="search-field"><input type="text" id="exploreSearchInput" name="q" value="${esc(q)}" placeholder="Search by title, author, subject, or shelf..." autocomplete="off"><button type="button" id="exploreSearchClear" class="search-clear-btn" ${q ? '' : 'hidden'}>&times;</button><button type="submit" class="search-submit-btn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg></button></div>
-        <select id="exploreCategorySelect" name="category" class="filter-select"><option value="">All Categories</option>${CATEGORIES.map((c) => `<option value="${esc(c)}" ${cat.toLowerCase() === c.toLowerCase() ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
-        <select id="exploreAvailabilitySelect" name="availability" class="filter-select"><option value="">All Availability</option><option value="Available" ${avail === 'Available' ? 'selected' : ''}>Available</option><option value="Borrowed" ${avail === 'Borrowed' ? 'selected' : ''}>All Copies Out</option><option value="Unavailable" ${avail === 'Unavailable' ? 'selected' : ''}>Unavailable</option></select>
-        <select id="exploreSortSelect" name="sort" class="filter-select"><option value="az" ${sort === 'az' ? 'selected' : ''}>Title: A to Z</option><option value="za" ${sort === 'za' ? 'selected' : ''}>Title: Z to A</option><option value="available" ${sort === 'available' ? 'selected' : ''}>Most Copies Available</option><option value="newest" ${sort === 'newest' ? 'selected' : ''}>Recently Added</option><option value="year" ${sort === 'year' ? 'selected' : ''}>Publication Year</option></select>
-        <button type="button" id="resetFiltersBtn" class="btn btn-ghost">Reset</button>
-      </form>
-      <div class="results-bar"><span id="exploreResultsCount" class="tabular">${d.books.length} ${d.books.length === 1 ? 'book' : 'books'} found</span><a href="${ctx.student ? '/student/dashboard' : '/my-books'}" class="text-link">Check my borrow requests &rarr;</a></div>
-      <div class="book-grid" id="exploreBooksGrid" ${d.books.length ? '' : 'hidden'}>${d.books.map(cardHtml).join('')}</div>
-      <div class="empty-state" id="exploreEmptyState" ${d.books.length ? 'hidden' : ''}><h3>No books found</h3><p>Try clearing the search box to browse all CSE books.</p><a href="/explore" class="btn btn-primary btn-sm">Show All Books</a></div>
-    </div></section>`));
-});
-
-app.get('/books/:id', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const d = await dbCall({ action: 'book_details', book_id: Number(req.params.id), student_id: ctx.student?.student_id || null });
-  if (!d.ok) return res.status(404).send(page(ctx, 'Not Found', '<section class="section"><div class="container" style="text-align:center;"><h1>Book Not Found</h1></div></section>'));
-  const b = d.book;
-  const ar = d.active_request;
-  res.send(page(ctx, `${b.title} — BookBridge`, `<section class="section"><div class="container">
-    <nav class="breadcrumb"><a href="/">Home</a><span>/</span><a href="/explore">Explore Books</a><span>/</span><a href="/explore?category=${encodeURIComponent(b.category)}">${esc(b.category)}</a><span>/</span><span>${esc(b.title)}</span></nav>
-    <div class="detail-grid">
-      <div class="detail-cover">${coverHtml(b.cover_image, b.title, b.author, b.category, true)}</div>
-      <div class="detail-info">
-        <div class="book-meta-line" style="margin-bottom:0.65rem;"><span>${esc(b.category)}</span><span>·</span><span class="status-text status-${esc(b.availability_status.toLowerCase())}">${esc(b.availability_status)}</span><span>·</span><span class="shelf-code">Shelf ${esc(b.shelf_location)}</span></div>
-        <h1>${esc(b.title)}</h1><p class="detail-author">by ${esc(b.author)}</p><p class="detail-description">${esc(b.description)}</p>
-        <div class="inventory-grid">
-          <div class="inventory-cell"><span class="inv-label">Total Copies</span><span class="inv-num">${b.total_copies}</span></div>
-          <div class="inventory-cell"><span class="inv-label">Available</span><span class="inv-num" style="color:${b.available_copies > 0 ? 'var(--status-ok)' : 'var(--status-err)'};">${b.available_copies}</span></div>
-          <div class="inventory-cell"><span class="inv-label">Reserved</span><span class="inv-num">${b.reserved_copies}</span></div>
-          <div class="inventory-cell"><span class="inv-label">Borrowed</span><span class="inv-num">${b.borrowed_copies}</span></div>
-        </div>
-        <dl class="meta-dl">
-          <div><dt>Book ID</dt><dd class="tabular">#${b.book_id}</dd></div>
-          <div><dt>Shelf Location</dt><dd class="shelf-code">${esc(b.shelf_location)}</dd></div>
-          <div><dt>Publisher</dt><dd>${esc(b.publisher || 'N/A')}</dd></div>
-          <div><dt>Publication Year</dt><dd class="tabular">${esc(b.publication_year || 'N/A')}</dd></div>
-          <div><dt>ISBN</dt><dd class="tabular">${esc(b.isbn || 'N/A')}</dd></div>
-          <div><dt>Collection Desk</dt><dd>${esc(ctx.info.counter_location)}</dd></div>
-        </dl>
-        <div class="notice-bar"><strong>Physical Collection Only:</strong> No PDFs or online delivery. After librarian approval, visit <strong>${esc(ctx.info.counter_location)}</strong> with your College ID card to collect from shelf <strong>${esc(b.shelf_location)}</strong>.</div>
-        <div class="detail-actions">
-          ${ar ? `<a href="/student/dashboard" class="btn btn-secondary">Active Request #${ar.request_id} (${esc(ar.status)})</a>` : b.available_copies > 0 ? `<a href="/books/${b.book_id}/borrow" class="btn btn-primary">Request Physical Borrowing</a>` : `<button class="btn btn-ghost" disabled>No Copies Currently Available</button>`}
-          <a href="/explore?category=${encodeURIComponent(b.category)}" class="btn btn-secondary">More in ${esc(b.category)}</a>
-        </div>
-      </div>
-    </div>
-  </div></section>`));
-});
-
-app.get('/books/:id/borrow', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (!ctx.student) {
-    addFlash(ctx.sess, 'Please sign in or register as a student to request a physical book.', 'warning');
-    return res.redirect(`/student/login?next=${encodeURIComponent(`/books/${req.params.id}/borrow`)}`);
-  }
-  const d = await dbCall({ action: 'book_details', book_id: Number(req.params.id), student_id: ctx.student.student_id });
-  if (!d.ok) return res.status(404).send(page(ctx, 'Not Found', '<section class="section"><div class="container"><h1>Book Not Found</h1></div></section>'));
-  const b = d.book;
-  res.send(page(ctx, `Request ${b.title} — BookBridge`, `<div class="form-wrap">
-    <nav class="breadcrumb"><a href="/explore">Explore Books</a><span>/</span><a href="/books/${b.book_id}">${esc(b.title)}</a><span>/</span><span>Request Borrowing</span></nav>
-    <div class="form-panel"><p class="section-kicker">Step 2 · Submit Borrowing Request</p><h1 style="font-size:1.65rem;">Request Physical Book Copy</h1><p class="form-lead">Your request is saved as <strong>Pending</strong>. Copies are only reserved after librarian approval and handed over physically at the college library counter.</p>
-      <div class="book-mini-banner"><div class="mini-cover">${coverHtml(b.cover_image, b.title, b.author, b.category)}</div><div><div style="font-weight:700;color:var(--navy);">${esc(b.title)}</div><div style="font-size:0.86rem;color:var(--ink-muted);">${esc(b.author)} · ${esc(b.category)}</div><div style="font-size:0.82rem;margin-top:0.15rem;"><span class="tabular" style="font-weight:600;color:${b.available_copies > 0 ? 'var(--status-ok)' : 'var(--status-err)'};">${b.available_copies}/${b.total_copies} copies available</span> · <span class="shelf-code">Shelf ${esc(b.shelf_location)}</span></div></div></div>
-      ${b.available_copies <= 0 ? '<div class="flash-item flash-error"><span>All physical copies are currently reserved or borrowed.</span></div>' : `
-        <div class="notice-bar"><strong>Requesting as:</strong> ${esc(ctx.student.full_name)} (${esc(ctx.student.usn)}) · ${esc(ctx.student.email)}<br><strong>Pickup Desk:</strong> ${esc(ctx.info.counter_location)} · ${esc(ctx.info.opening_hours)}</div>
-        <form method="post" action="/books/${b.book_id}/borrow"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-          <div class="form-group"><label for="notes">Notes for the Librarian (optional)</label><textarea id="notes" name="notes" placeholder="e.g. Need for lab exam; will visit counter tomorrow..."></textarea></div>
-          <div style="display:flex;gap:0.65rem;"><button type="submit" class="btn btn-primary" style="flex:1;">Submit Borrowing Request</button><a href="/books/${b.book_id}" class="btn btn-ghost">Cancel</a></div>
-        </form>`}
-    </div>
-  </div>`));
-});
-
-app.post('/books/:id/borrow', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (!ctx.student) { addFlash(ctx.sess, 'Please sign in as a student first.', 'warning'); return res.redirect('/student/login'); }
-  const out = await dbCall({ action: 'borrow_request', student_id: ctx.student.student_id, book_id: Number(req.params.id), notes: req.body.notes });
-  addFlash(ctx.sess, out.message || out.error, out.ok ? 'success' : 'error');
-  if (out.ok) return res.redirect('/student/dashboard');
-  res.redirect(`/books/${req.params.id}`);
-});
-
-app.get('/my-books', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (ctx.student) return res.redirect('/student/dashboard');
-  const email = String(req.query.email || '').trim().toLowerCase();
-  const d = await dbCall({ action: 'my_books', email });
-  const rows = d.requests || [];
-  res.send(page(ctx, 'My Books — BookBridge', `
-    <section class="page-header"><div class="container"><div class="section-header-row" style="margin-bottom:0;"><div><p class="section-kicker">Track Requests</p><h1>My Books</h1><p>Sign in for the full student dashboard, or look up requests by email.</p></div><a href="/student/login" class="btn btn-primary btn-sm">Student Login</a></div></div></section>
-    <section class="section"><div class="container">
-      <form method="get" action="/my-books" class="form-panel" style="max-width:680px;margin-bottom:2rem;padding:1.4rem 1.5rem;">
-        <label for="myBooksEmail" style="display:block;font-weight:600;color:var(--navy);margin-bottom:0.45rem;">Student Email Address</label>
-        <div style="display:flex;gap:0.65rem;flex-wrap:wrap;"><input type="email" id="myBooksEmail" name="email" value="${esc(email)}" placeholder="e.g. ananya.rao@cse.edu" required style="flex:1;min-width:220px;min-height:42px;padding:0.55rem 0.85rem;border:1px solid var(--border-strong);border-radius:var(--radius-sm);"><button type="submit" class="btn btn-primary">Look Up Requests</button></div>
-      </form>
-      ${email ? (rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Book</th><th>Shelf</th><th>Requested</th><th>Borrowed</th><th>Due Date</th><th>Returned</th><th>Status</th></tr></thead><tbody>
-        ${rows.map((r) => `<tr><td class="tabular">#${r.request_id}</td><td><a href="/books/${r.book_id}" style="font-weight:600;color:var(--navy);">${esc(r.title)}</a></td><td class="shelf-code">${esc(r.shelf_location)}</td><td class="tabular">${esc(r.request_date)}</td><td class="tabular">${esc(r.borrow_date || '—')}</td><td class="tabular">${esc(r.due_date || '—')}</td><td class="tabular">${esc(r.return_date || '—')}</td><td><span class="status-text status-${esc(r.status.toLowerCase())}">${esc(r.status)}</span></td></tr>`).join('')}
-      </tbody></table></div>` : `<div class="empty-state"><h3>No requests found</h3><p>No records for ${esc(email)}.</p></div>`) : `<div class="empty-state" style="text-align:left;max-width:680px;"><h3>Full Student Dashboard Available</h3><p style="margin-left:0;">Register or sign in to submit requests and track approvals. To preview seeded records, look up <span class="tabular">ananya.rao@cse.edu</span> or <span class="tabular">karthik.menon@cse.edu</span>.</p><a href="/student/register" class="btn btn-secondary btn-sm">Register Student Account</a></div>`}
-    </div></section>`));
-});
-
-app.get('/about', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const { stats } = await dbCall({ action: 'about' });
-  const info = ctx.info;
-  res.send(page(ctx, 'About — BookBridge', `
-    <section class="page-header"><div class="container"><p class="section-kicker">About BookBridge</p><h1>Connecting CSE Students to the Physical College Library</h1><p>Reserve textbooks online, then collect and return physical copies at the library counter.</p></div></section>
-    <section class="section"><div class="container">
-      <div class="collection-banner"><p>${esc(info.banner_text)}</p></div>
-      <div class="about-split">
-        <div><h2 class="section-heading" style="margin-bottom:0.75rem;">Why BookBridge?</h2><p style="color:var(--ink-muted);margin-bottom:1rem;">BookBridge replaces manual registers with a transaction-safe SQLite inventory connected to the CSE department's physical library desk.</p><a href="/explore" class="btn btn-primary">Explore the Catalog</a></div>
-        <div class="kpi-grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
-          <div class="kpi-card"><div class="kpi-label">Registered Books</div><div class="kpi-num">${stats.total_books}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Physical Copies</div><div class="kpi-num">${stats.total_copies}</div></div>
-          <div class="kpi-card"><div class="kpi-label">CSE Categories</div><div class="kpi-num">${stats.total_categories}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Registered Students</div><div class="kpi-num">${stats.total_students}</div></div>
-        </div>
-      </div>
-      <div class="collection-cards" style="margin-top:2.5rem;">
-        <div class="collection-card"><h3>Opening Hours</h3><p>${esc(info.opening_hours)}</p><p style="margin-top:0.4rem;">${esc(info.counter_location)}</p></div>
-        <div class="collection-card"><h3>Collection Instructions</h3><p>${esc(info.collection_instructions)}</p></div>
-        <div class="collection-card"><h3>Return Instructions</h3><p>${esc(info.return_instructions)}</p></div>
-      </div>
-    </div></section>`));
-});
-
-// ---------------------------------------------------------------------------
-// Student Module
-// ---------------------------------------------------------------------------
-
-app.get('/student/register', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (ctx.student) return res.redirect('/student/dashboard');
-  const nxt = String(req.query.next || '');
-  res.send(page(ctx, 'Student Registration — BookBridge', `<div class="form-wrap" style="max-width:540px;"><div class="form-panel">
-    <p class="section-kicker">Student Portal</p><h1 style="font-size:1.65rem;">Register Student Account</h1><p class="form-lead">Reserve CSE books online and collect them physically from the college library counter.</p>
-    <form method="post" action="/student/register${nxt ? `?next=${encodeURIComponent(nxt)}` : ''}"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-      <div class="form-group"><label>Full Name</label><input name="full_name" required></div>
-      <div class="form-grid"><div class="form-group"><label>College Email</label><input type="email" name="email" required></div><div class="form-group"><label>USN / Roll Number</label><input name="usn" placeholder="1RV22CS045" required></div></div>
-      <div class="form-grid"><div class="form-group"><label>Department</label><input name="department" value="CSE"></div><div class="form-group"><label>Semester</label><select name="semester">${['1st Sem','2nd Sem','3rd Sem','4th Sem','5th Sem','6th Sem','7th Sem','8th Sem'].map((s) => `<option>${s}</option>`).join('')}</select></div></div>
-      <div class="form-grid"><div class="form-group"><label>Password</label><input type="password" name="password" minlength="8" required></div><div class="form-group"><label>Confirm Password</label><input type="password" name="confirm_password" minlength="8" required></div></div>
-      <button type="submit" class="btn btn-primary btn-block">Create Student Account</button>
-    </form>
-    <div style="margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--border);text-align:center;font-size:0.88rem;">Already registered? <a href="/student/login${nxt ? `?next=${encodeURIComponent(nxt)}` : ''}" class="text-link">Sign in</a></div>
-  </div></div>`));
-});
-
-app.post('/student/register', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const out = await dbCall({ action: 'student_register', ...req.body });
-  if (!out.ok) { addFlash(ctx.sess, out.error, 'error'); return res.redirect('/student/register'); }
-  ctx.sess.student_id = out.student_id;
-  ctx.sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(ctx.sess, `Welcome to BookBridge, ${out.full_name}!`, 'success');
-  res.redirect(safeNext(req.query.next, '/student/dashboard'));
-});
-
-app.get('/student/login', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (ctx.student) return res.redirect('/student/dashboard');
-  const nxt = String(req.query.next || '');
-  res.send(page(ctx, 'Student Login — BookBridge', `<div class="form-wrap" style="max-width:460px;"><div class="form-panel">
-    <p class="section-kicker">Student Portal</p><h1 style="font-size:1.65rem;">Student Sign In</h1><p class="form-lead">Sign in to request physical books, track approvals, and check return due dates.</p>
-    <form method="post" action="/student/login${nxt ? `?next=${encodeURIComponent(nxt)}` : ''}"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-      <div class="form-group"><label>College Email or USN</label><input name="email" placeholder="ananya.rao@cse.edu" required></div>
-      <div class="form-group"><label>Password</label><input type="password" name="password" required></div>
-      <button type="submit" class="btn btn-primary btn-block">Sign In as Student</button>
-    </form>
-    <div style="margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--border);text-align:center;font-size:0.88rem;">New student? <a href="/student/register${nxt ? `?next=${encodeURIComponent(nxt)}` : ''}" class="text-link">Create a student account</a></div>
-  </div></div>`));
-});
-
-app.post('/student/login', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const out = await dbCall({ action: 'student_login', email: req.body.email, password: req.body.password });
-  if (!out.ok) { addFlash(ctx.sess, out.error, 'error'); return res.redirect('/student/login'); }
-  ctx.sess.student_id = out.student.student_id;
-  ctx.sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(ctx.sess, `Welcome back, ${out.student.full_name}.`, 'success');
-  res.redirect(safeNext(req.query.next, '/student/dashboard'));
-});
-
-app.post('/student/logout', (req, res) => {
-  const { sess } = getSession(req, res);
-  sess.student_id = null;
-  sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(sess, 'Signed out of your student account.', 'success');
-  res.redirect('/');
-});
-
-app.get('/student/dashboard', async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (!ctx.student) { addFlash(ctx.sess, 'Please sign in as a student.', 'warning'); return res.redirect('/student/login?next=/student/dashboard'); }
-  const d = await dbCall({ action: 'student_dashboard', student_id: ctx.student.student_id });
-  const all = d.requests || [];
-  const pending = all.filter((r) => r.status === 'Pending');
-  const approved = all.filter((r) => r.status === 'Approved');
-  const borrowed = all.filter((r) => r.status === 'Borrowed' || r.status === 'Overdue');
-  const history = all.filter((r) => r.status === 'Returned' || r.status === 'Rejected');
-  const s = ctx.student;
-  res.send(page(ctx, 'Student Dashboard — BookBridge', `
-    <section class="page-header"><div class="container"><div class="section-header-row" style="margin-bottom:0;"><div><p class="section-kicker">Student Dashboard</p><h1>Welcome, ${esc(s.full_name)}</h1><p class="tabular">${esc(s.usn)} · ${esc(s.email)} · ${esc(s.department)} (${esc(s.semester)})</p></div><a href="/explore" class="btn btn-primary btn-sm">Explore &amp; Request Books</a></div></div></section>
-    <section class="section"><div class="container">
-      <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-label">Pending Requests</div><div class="kpi-num">${pending.length}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Approved (Ready to Collect)</div><div class="kpi-num">${approved.length}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Currently Borrowed</div><div class="kpi-num">${borrowed.length}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Borrowing History</div><div class="kpi-num">${history.length}</div></div>
-      </div>
-      <div class="notice-bar"><strong>Physical Collection Reminder:</strong> Once marked <strong>Approved</strong>, visit <strong>${esc(ctx.info.counter_location)}</strong> (${esc(ctx.info.opening_hours)}) with your College ID card.</div>
-      <h2 class="section-heading" style="font-size:1.35rem;margin:1.75rem 0 0.75rem;">Approved — Ready to Collect at Library Counter</h2>
-      <div class="table-scroll" style="margin-bottom:2rem;"><table class="data-table"><thead><tr><th>Req ID</th><th>Book</th><th>Shelf</th><th>Approved Date</th><th>Status</th><th>Librarian Note</th></tr></thead><tbody>
-        ${approved.length ? approved.map((r) => `<tr><td class="tabular">#${r.request_id}</td><td><a href="/books/${r.book_id}" style="font-weight:600;color:var(--navy);">${esc(r.title)}</a></td><td class="shelf-code">${esc(r.shelf_location)}</td><td class="tabular">${esc(r.approved_date || '—')}</td><td><span class="status-text status-approved">Approved</span></td><td>${esc(r.librarian_notes || 'Bring your College ID.')}</td></tr>`).join('') : '<tr><td colspan="6" style="text-align:center;padding:1.4rem;color:var(--ink-muted);">No approved requests waiting for pickup.</td></tr>'}
-      </tbody></table></div>
-      <h2 class="section-heading" style="font-size:1.35rem;margin:1.75rem 0 0.75rem;">Currently Borrowed Books &amp; Return Dates</h2>
-      <div class="table-scroll" style="margin-bottom:2rem;"><table class="data-table"><thead><tr><th>Req ID</th><th>Book</th><th>Shelf</th><th>Borrowed</th><th>Return Due</th><th>Status</th></tr></thead><tbody>
-        ${borrowed.length ? borrowed.map((r) => `<tr><td class="tabular">#${r.request_id}</td><td><a href="/books/${r.book_id}" style="font-weight:600;color:var(--navy);">${esc(r.title)}</a></td><td class="shelf-code">${esc(r.shelf_location)}</td><td class="tabular">${esc(r.borrow_date || '—')}</td><td class="tabular" style="${r.status === 'Overdue' ? 'color:var(--status-err);font-weight:700;' : ''}">${esc(r.due_date || '—')}</td><td><span class="status-text status-${esc(r.status.toLowerCase())}">${esc(r.status)}</span></td></tr>`).join('') : '<tr><td colspan="6" style="text-align:center;padding:1.4rem;color:var(--ink-muted);">No physical books currently checked out.</td></tr>'}
-      </tbody></table></div>
-      <h2 class="section-heading" style="font-size:1.35rem;margin:1.75rem 0 0.75rem;">Pending Borrowing Requests</h2>
-      <div class="table-scroll" style="margin-bottom:2rem;"><table class="data-table"><thead><tr><th>Req ID</th><th>Book</th><th>Requested</th><th>Available Copies</th><th>Status</th><th>Your Note</th></tr></thead><tbody>
-        ${pending.length ? pending.map((r) => `<tr><td class="tabular">#${r.request_id}</td><td><a href="/books/${r.book_id}" style="font-weight:600;color:var(--navy);">${esc(r.title)}</a></td><td class="tabular">${esc(r.request_date)}</td><td class="tabular">${r.available_copies}/${r.total_copies}</td><td><span class="status-text status-pending">Pending</span></td><td>${esc(r.notes || '—')}</td></tr>`).join('') : '<tr><td colspan="6" style="text-align:center;padding:1.4rem;color:var(--ink-muted);">No pending requests.</td></tr>'}
-      </tbody></table></div>
-      <h2 class="section-heading" style="font-size:1.35rem;margin:1.75rem 0 0.75rem;">Borrowing History</h2>
-      <div class="table-scroll"><table class="data-table"><thead><tr><th>Req ID</th><th>Book</th><th>Requested</th><th>Borrowed</th><th>Returned</th><th>Status</th></tr></thead><tbody>
-        ${history.length ? history.map((r) => `<tr><td class="tabular">#${r.request_id}</td><td><a href="/books/${r.book_id}" style="font-weight:600;color:var(--navy);">${esc(r.title)}</a></td><td class="tabular">${esc(r.request_date)}</td><td class="tabular">${esc(r.borrow_date || '—')}</td><td class="tabular">${esc(r.return_date || '—')}</td><td><span class="status-text status-${esc(r.status.toLowerCase())}">${esc(r.status)}</span></td></tr>`).join('') : '<tr><td colspan="6" style="text-align:center;padding:1.4rem;color:var(--ink-muted);">No past history yet.</td></tr>'}
-      </tbody></table></div>
-    </div></section>`));
-});
-
-// ---------------------------------------------------------------------------
-// Librarian Module (with /admin aliases)
-// ---------------------------------------------------------------------------
-
-app.get(['/librarian/login', '/admin/login'], async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (ctx.librarian) return res.redirect('/librarian');
-  res.send(page(ctx, 'Librarian Login — BookBridge', `<div class="form-wrap" style="max-width:460px;"><div class="form-panel">
-    <p class="section-kicker">College Library Desk</p><h1 style="font-size:1.65rem;">Librarian Sign In</h1><p class="form-lead">Manage physical inventory, approve requests, confirm handovers, and log returns.</p>
-    <form method="post" action="/librarian/login"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-      <div class="form-group"><label>Librarian Email</label><input type="email" name="email" required></div>
-      <div class="form-group"><label>Password</label><input type="password" name="password" required></div>
-      <button type="submit" class="btn btn-primary btn-block">Sign In as Librarian</button>
-    </form>
-    ${!ctx.hasLibrarian ? '<div style="margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--border);text-align:center;font-size:0.88rem;">First-time setup? <a href="/librarian/setup" class="text-link">Create Librarian Account</a></div>' : ''}
-  </div></div>`));
-});
-
-app.post(['/librarian/login', '/admin/login'], async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const out = await dbCall({ action: 'librarian_login', email: req.body.email, password: req.body.password });
-  if (!out.ok) { addFlash(ctx.sess, out.error, 'error'); return res.redirect('/librarian/login'); }
-  ctx.sess.librarian_id = out.librarian.librarian_id;
-  ctx.sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(ctx.sess, `Signed in as Librarian ${out.librarian.full_name}.`, 'success');
-  res.redirect('/librarian');
-});
-
-app.get(['/librarian/setup', '/admin/setup'], async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (ctx.hasLibrarian) return res.redirect('/librarian/login');
-  res.send(page(ctx, 'Librarian Setup — BookBridge', `<div class="form-wrap" style="max-width:500px;"><div class="form-panel">
-    <p class="section-kicker">One-Time Setup</p><h1 style="font-size:1.65rem;">Create Librarian Account</h1><p class="form-lead">This page locks permanently once saved.</p>
-    <form method="post" action="/librarian/setup"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-      <div class="form-grid"><div class="form-group"><label>Full Name</label><input name="full_name" required></div><div class="form-group"><label>Staff ID</label><input name="staff_id" value="LIB-01" required></div></div>
-      <div class="form-group"><label>Librarian Email</label><input type="email" name="email" required></div>
-      <div class="form-grid"><div class="form-group"><label>Password</label><input type="password" name="password" minlength="8" required></div><div class="form-group"><label>Confirm Password</label><input type="password" name="confirm_password" minlength="8" required></div></div>
-      <button type="submit" class="btn btn-primary btn-block">Create Librarian Account</button>
-    </form>
-  </div></div>`));
-});
-
-app.post(['/librarian/setup', '/admin/setup'], async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  const out = await dbCall({ action: 'librarian_setup', ...req.body });
-  if (!out.ok) { addFlash(ctx.sess, out.error, 'error'); return res.redirect('/librarian/setup'); }
-  ctx.sess.librarian_id = out.librarian_id;
-  ctx.sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(ctx.sess, 'Librarian account created.', 'success');
-  res.redirect('/librarian');
-});
-
-app.post(['/librarian/logout', '/admin/logout'], (req, res) => {
-  const { sess } = getSession(req, res);
-  sess.librarian_id = null;
-  sess.csrf = crypto.randomBytes(24).toString('hex');
-  addFlash(sess, 'Signed out of the Librarian Console.', 'success');
-  res.redirect('/');
-});
-
-app.get(['/librarian', '/admin'], async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  if (!ctx.librarian) { addFlash(ctx.sess, 'Please sign in as a librarian.', 'warning'); return res.redirect('/librarian/login'); }
-  const tab = String(req.query.tab || 'requests');
-  const stFilter = String(req.query.status || '');
-  const d = await dbCall({ action: 'librarian_data', edit_book: req.query.edit_book || 0, status_filter: stFilter });
-  const eb = d.edit_book;
-  const info = d.library_info;
-  let bodyTab = '';
-
-  if (tab === 'requests') {
-    bodyTab = `<div class="status-filter-row"><a href="/librarian?tab=requests" class="${!stFilter ? 'active' : ''}">All</a>${['Pending','Approved','Borrowed','Overdue','Returned','Rejected'].map((s) => `<a href="/librarian?tab=requests&status=${s}" class="${stFilter === s ? 'active' : ''}">${s}</a>`).join('')}</div>
-      <div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Student</th><th>Book &amp; Shelf</th><th>Copies (A/R/B/T)</th><th>Dates</th><th>Status</th><th>Librarian Desk Action</th></tr></thead><tbody>
-      ${d.requests.map((r) => `<tr><td class="tabular">#${r.request_id}</td>
-        <td><strong>${esc(r.student_name)}</strong><div class="tabular" style="font-size:0.78rem;color:var(--navy);">${esc(r.usn)}</div><div style="font-size:0.75rem;color:var(--ink-muted);">${esc(r.student_email)}</div></td>
-        <td><strong>${esc(r.title)}</strong><div class="shelf-code">Shelf ${esc(r.shelf_location)}</div>${r.notes ? `<div style="font-size:0.75rem;color:var(--ink-muted);">Note: ${esc(r.notes)}</div>` : ''}</td>
-        <td class="tabular">${r.available_copies}/${r.reserved_copies}/${r.borrowed_copies}/${r.total_copies}</td>
-        <td class="tabular" style="font-size:0.78rem;"><div>Req: ${esc(r.request_date)}</div>${r.borrow_date ? `<div>Out: ${esc(r.borrow_date)}</div>` : ''}${r.due_date ? `<div style="${r.status === 'Overdue' ? 'color:var(--status-err);font-weight:700;' : ''}">Due: ${esc(r.due_date)}</div>` : ''}${r.return_date ? `<div>Ret: ${esc(r.return_date)}</div>` : ''}</td>
-        <td><span class="status-text status-${esc(r.status.toLowerCase())}">${esc(r.status)}</span></td>
-        <td>${r.status === 'Pending'
-          ? `<div class="desk-action-box"><form method="post" action="/librarian/requests/${r.request_id}/status"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="hidden" name="action" value="approve"><input type="text" name="librarian_notes" class="desk-note-input" placeholder="Pickup note" style="margin-bottom:0.35rem;"><button class="btn btn-primary btn-sm" ${r.available_copies <= 0 ? 'disabled' : ''}>Approve &amp; Reserve</button></form><form method="post" action="/librarian/requests/${r.request_id}/status"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="hidden" name="action" value="reject"><button class="btn btn-danger btn-sm">Reject</button></form></div>`
-          : r.status === 'Approved'
-            ? `<div class="desk-action-box"><form method="post" action="/librarian/requests/${r.request_id}/status"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="hidden" name="action" value="handover"><div class="desk-inline-fields" style="margin-bottom:0.3rem;"><div><label>Borrow Date</label><input type="date" name="borrow_date" value="${d.today_iso}" required></div><div><label>Return Due</label><input type="date" name="due_date" value="${d.default_due}" required></div></div><label class="desk-check-label" style="margin-bottom:0.3rem;"><input type="checkbox" required> Student ID verified at counter</label><button class="btn btn-primary btn-sm">Confirm Handover</button></form><form method="post" action="/librarian/requests/${r.request_id}/status"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="hidden" name="action" value="reject"><button class="btn btn-ghost btn-sm">Cancel Hold</button></form></div>`
-            : (r.status === 'Borrowed' || r.status === 'Overdue')
-              ? `<div class="desk-action-box"><form method="post" action="/librarian/requests/${r.request_id}/status"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="hidden" name="action" value="return"><input type="date" name="return_date" value="${d.today_iso}" class="desk-note-input" style="margin-bottom:0.3rem;" required><input type="text" name="librarian_notes" class="desk-note-input" placeholder="Condition note" style="margin-bottom:0.3rem;"><button class="btn btn-secondary btn-sm">Mark Returned</button></form></div>`
-              : `<span style="font-size:0.8rem;color:var(--ink-light);">${esc(r.librarian_notes || 'Closed')}</span>`}</td></tr>`).join('')}
-      </tbody></table></div>`;
-  } else if (tab === 'books') {
-    bodyTab = `<div class="admin-books-layout">
-      <div class="form-panel"><h2 style="font-size:1.25rem;">${eb ? 'Edit Book &amp; Inventory' : 'Add New Physical Book'}</h2>
-        <form method="post" action="${eb ? `/librarian/books/${eb.book_id}/edit` : '/librarian/books/add'}" style="margin-top:1rem;"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-          <div class="form-group"><label>Book Title</label><input name="title" value="${esc(eb?.title || '')}" required></div>
-          <div class="form-group"><label>Author</label><input name="author" value="${esc(eb?.author || '')}" required></div>
-          <div class="form-group"><label>Category</label><select name="category">${CATEGORIES.map((c) => `<option ${eb?.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-          <div class="form-grid"><div class="form-group"><label>Total Copies</label><input type="number" name="total_copies" min="0" value="${eb ? eb.total_copies : 3}" required></div><div class="form-group"><label>Shelf Location</label><input name="shelf_location" value="${esc(eb?.shelf_location || 'CSE-A1')}" required></div></div>
-          <div class="form-grid"><div class="form-group"><label>Publisher</label><input name="publisher" value="${esc(eb?.publisher || '')}"></div><div class="form-group"><label>Year</label><input type="number" name="publication_year" value="${esc(eb?.publication_year || '')}"></div></div>
-          <div class="form-group"><label>ISBN</label><input name="isbn" value="${esc(eb?.isbn || '')}"></div>
-          <div class="form-group"><label>Description</label><textarea name="description" required>${esc(eb?.description || '')}</textarea></div>
-          <button type="submit" class="btn btn-primary">${eb ? 'Save Changes' : 'Add Book'}</button> ${eb ? '<a href="/librarian?tab=books" class="btn btn-ghost">Cancel</a>' : ''}
-        </form>
-      </div>
-      <div class="table-scroll"><table class="data-table"><thead><tr><th>Title &amp; Author</th><th>A / R / B</th><th>Qty &amp; Shelf Update</th><th>Actions</th></tr></thead><tbody>
-        ${d.books.map((b) => `<tr><td><strong>${esc(b.title)}</strong><div style="font-size:0.78rem;color:var(--ink-muted);">${esc(b.author)} · ${esc(b.category)}</div></td>
-          <td class="tabular"><strong style="color:${b.available_copies > 0 ? 'var(--status-ok)' : 'var(--status-err)'};">${b.available_copies}</strong> / ${b.reserved_copies} / ${b.borrowed_copies}</td>
-          <td><form method="post" action="/librarian/books/${b.book_id}/inventory" style="display:flex;gap:0.35rem;align-items:center;"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><input type="number" name="total_copies" value="${b.total_copies}" min="${b.reserved_copies + b.borrowed_copies}" style="width:58px;min-height:32px;padding:0.2rem;border:1px solid var(--border-strong);border-radius:4px;"><input type="text" name="shelf_location" value="${esc(b.shelf_location)}" style="width:104px;min-height:32px;padding:0.2rem;border:1px solid var(--border-strong);border-radius:4px;font-family:var(--font-mono);font-size:0.78rem;"><button class="btn btn-ghost btn-sm" style="min-height:32px;">Save</button></form></td>
-          <td><div class="table-actions"><a href="/librarian?tab=books&edit_book=${b.book_id}" class="btn btn-secondary btn-sm">Edit</a><form method="post" action="/librarian/books/${b.book_id}/delete" data-confirm="Delete '${esc(b.title)}'?"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}"><button class="btn btn-danger btn-sm">Delete</button></form></div></td></tr>`).join('')}
-      </tbody></table></div>
-    </div>`;
-  } else if (tab === 'history') {
-    bodyTab = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Tx ID</th><th>Action</th><th>Book</th><th>Student</th><th>Borrow / Due / Return</th><th>Handled By</th><th>Notes</th></tr></thead><tbody>
-      ${d.transactions.map((t) => `<tr><td class="tabular">#${t.transaction_id}</td><td><strong>${esc(t.action_type)}</strong><div class="tabular" style="font-size:0.74rem;color:var(--ink-light);">${esc((t.created_at || '').slice(0, 16))}</div></td><td><strong>${esc(t.title)}</strong><div class="shelf-code">${esc(t.shelf_location)}</div></td><td>${esc(t.student_name || '—')}${t.student_usn ? `<div class="tabular" style="font-size:0.75rem;color:var(--ink-muted);">${esc(t.student_usn)}</div>` : ''}</td><td class="tabular" style="font-size:0.78rem;">${t.borrow_date ? `Out: ${esc(t.borrow_date)}<br>` : ''}${t.due_date ? `Due: ${esc(t.due_date)}<br>` : ''}${t.return_date ? `Ret: ${esc(t.return_date)}` : ''}${!t.borrow_date && !t.due_date && !t.return_date ? '—' : ''}</td><td>${esc(t.librarian_name || 'System / Student')}</td><td style="font-size:0.8rem;color:var(--ink-muted);">${esc(t.notes)}</td></tr>`).join('')}
-    </tbody></table></div>`;
-  } else if (tab === 'students') {
-    bodyTab = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Student Name</th><th>USN</th><th>Email</th><th>Dept / Sem</th><th>Requests</th><th>Active Loans</th></tr></thead><tbody>
-      ${d.students.map((s) => `<tr><td><strong>${esc(s.full_name)}</strong></td><td class="tabular">${esc(s.usn)}</td><td>${esc(s.email)}</td><td>${esc(s.department)} · ${esc(s.semester)}</td><td class="tabular">${s.request_count}</td><td class="tabular">${s.active_loans}</td></tr>`).join('')}
-    </tbody></table></div>`;
+function renderLayout({ title, activePath, user, hasAdmin, csrf, flashes, bodyHtml }) {
+  const act = (p) => (activePath === p ? ' class="active"' : '');
+  let desktopLinks = '';
+  let mobileLinks = '';
+  if (user && user.role === 'admin') {
+    desktopLinks = `
+      <li><a href="/"${act('/')}>Home</a></li>
+      <li><a href="/explore"${act('/explore')}>Explore Books</a></li>
+      <li><a href="/exchange"${act('/exchange')}>Book Exchange</a></li>
+      <li><a href="/librarian"${act('/librarian')}>Librarian Dashboard</a></li>`;
+    mobileLinks = `
+      <a href="/">Home</a><a href="/explore">Explore Books</a><a href="/exchange">Book Exchange</a><a href="/librarian">Librarian Dashboard</a>
+      <div class="drawer-actions"><form method="post" action="/logout" style="width:100%"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-secondary">Logout</button></form></div>`;
+  } else if (user) {
+    desktopLinks = `
+      <li><a href="/"${act('/')}>Home</a></li>
+      <li><a href="/explore"${act('/explore')}>Explore Books</a></li>
+      <li><a href="/exchange"${act('/exchange')}>Book Exchange</a></li>
+      <li><a href="/dashboard"${act('/dashboard')}>My Dashboard</a></li>
+      <li><a href="/my-books"${act('/my-books')}>My Books</a></li>
+      <li><a href="/my-exchange"${act('/my-exchange')}>My Exchange</a></li>
+      <li><a href="/profile"${act('/profile')}>Profile</a></li>`;
+    mobileLinks = `
+      <a href="/">Home</a><a href="/explore">Explore Books</a><a href="/exchange">Book Exchange</a>
+      <a href="/dashboard">My Dashboard</a><a href="/my-books">My Books</a><a href="/my-exchange">My Exchange</a><a href="/profile">Profile</a>
+      <div class="drawer-actions"><form method="post" action="/logout" style="width:100%"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-secondary">Logout</button></form></div>`;
   } else {
-    bodyTab = `<div class="form-panel" style="max-width:760px;"><h2 style="font-size:1.25rem;">Library Collection &amp; Counter Information</h2><p class="form-lead" style="margin-bottom:1.25rem;">Edits appear immediately across the Homepage, About page, Book Details, and Student Dashboard.</p>
-      <form method="post" action="/librarian/settings"><input type="hidden" name="csrf_token" value="${esc(ctx.sess.csrf)}">
-        <div class="form-group"><label>Library Connection Notice</label><textarea name="banner_text" required>${esc(info.banner_text)}</textarea></div>
-        <div class="form-grid"><div class="form-group"><label>Designated Counter / Location</label><input name="counter_location" value="${esc(info.counter_location)}" required></div><div class="form-group"><label>Opening Hours</label><input name="opening_hours" value="${esc(info.opening_hours)}" required></div></div>
-        <div class="form-grid"><div class="form-group"><label>Desk Email</label><input type="email" name="contact_email" value="${esc(info.contact_email)}" required></div><div class="form-group"><label>Standard Loan Days</label><input type="number" name="loan_duration_days" min="1" max="90" value="${esc(info.loan_duration_days)}" required></div></div>
-        <div class="form-group"><label>Collection Instructions</label><textarea name="collection_instructions" required>${esc(info.collection_instructions)}</textarea></div>
-        <div class="form-group"><label>Return Instructions</label><textarea name="return_instructions" required>${esc(info.return_instructions)}</textarea></div>
-        <button type="submit" class="btn btn-primary">Save Library Collection Information</button>
+    desktopLinks = `
+      <li><a href="/"${act('/')}>Home</a></li>
+      <li><a href="/explore"${act('/explore')}>Explore Books</a></li>
+      <li><a href="/exchange"${act('/exchange')}>Book Exchange</a></li>
+      <li><a href="/#categories">Categories</a></li>
+      <li><a href="/about"${act('/about')}>About Us</a></li>
+      <li><a href="/contact"${act('/contact')}>Contact</a></li>`;
+    mobileLinks = `
+      <a href="/">Home</a><a href="/explore">Explore Books</a><a href="/exchange">Book Exchange</a>
+      <a href="/#categories">Categories</a><a href="/about">About Us</a><a href="/contact">Contact</a>
+      <a href="/student/login">Student Login</a><a href="/student/register">Student Register</a><a href="/librarian/login">Librarian Login</a>`;
+  }
+
+  const desktopActions = user
+    ? `<form method="post" action="/logout" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-secondary btn-sm">Logout</button></form>`
+    : `<a href="/student/login" class="btn btn-secondary btn-sm">Student Login</a>
+       <a href="/student/register" class="btn btn-primary btn-sm">Student Register</a>
+       <a href="/librarian/login" class="btn btn-gold btn-sm">Librarian Login</a>`;
+
+  const flashHtml = flashes.length
+    ? `<div class="flash-container" role="status" aria-live="polite">${flashes
+        .map((f) => `<div class="flash-item flash-${esc(f.category)}"><span>${esc(f.message)}</span><button type="button" class="flash-dismiss" aria-label="Dismiss message">&times;</button></div>`)
+        .join('')}</div>`
+    : '';
+
+  const year = new Date().getFullYear();
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${esc(title)}</title>
+  <meta name="description" content="BookBridge is an exclusive digital library and community book exchange platform for Computer Science and Engineering (CSE) students.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="nav-wrap" aria-label="Primary navigation">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H10a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H4.5A2.5 2.5 0 0 0 2 19.5V5.5z"/>
+            <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H14a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h5.5A2.5 2.5 0 0 1 22 19.5V5.5z"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">BookBridge</span>
+          <span class="brand-sub">CSE Digital Library</span>
+        </span>
+      </a>
+      <ul class="nav-links">${desktopLinks}</ul>
+      <div class="nav-actions">${desktopActions}</div>
+      <button type="button" id="mobileMenuBtn" class="mobile-menu-btn" aria-label="Toggle menu" aria-expanded="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+        </svg>
+      </button>
+    </nav>
+    <div id="mobileDrawer" class="mobile-drawer">${mobileLinks}</div>
+  </header>
+  ${flashHtml}
+  <main>${bodyHtml}</main>
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="footer-brand-name">BOOKBRIDGE</div>
+          <div class="footer-tagline">&ldquo;CSE Digital Library &amp; Community Book Exchange.&rdquo;</div>
+          <p style="font-size:0.88rem;max-width:340px;">A dedicated digital library and peer book exchange built exclusively for Computer Science and Engineering students.</p>
+        </div>
+        <div class="footer-col">
+          <h4>CSE Library</h4>
+          <ul>
+            <li><a href="/explore">Explore Textbooks</a></li>
+            <li><a href="/#categories">13 CSE Categories</a></li>
+            <li><a href="/exchange">Book Exchange</a></li>
+            <li><a href="/exchange/list">List Your Textbook</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Portals</h4>
+          <ul>
+            ${
+              user && user.role === 'admin'
+                ? '<li><a href="/librarian">Librarian Dashboard</a></li><li><a href="/librarian?section=availability">Book Availability</a></li><li><a href="/librarian?section=returns">Return Management</a></li>'
+                : user
+                  ? '<li><a href="/dashboard">My Dashboard</a></li><li><a href="/my-books">My Books</a></li><li><a href="/my-exchange">My Exchange</a></li><li><a href="/profile">Profile</a></li>'
+                  : `<li><a href="/student/login">Student Login</a></li><li><a href="/student/register">Student Register</a></li><li><a href="/librarian/login">Librarian Login</a></li>${!hasAdmin ? '<li><a href="/admin/setup">Librarian Setup</a></li>' : ''}`
+            }
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Platform</h4>
+          <ul>
+            <li><a href="/about">About BookBridge</a></li>
+            <li><a href="/about#institutional">Future College Integration</a></li>
+            <li><a href="/contact">Contact</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; ${year} BookBridge — CSE Digital Library &amp; Community Book Exchange.</span>
+        <span>Built with Python, Flask &amp; SQLite.</span>
+      </div>
+    </div>
+  </footer>
+  <div id="confirmModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card">
+      <h3 id="confirmModalTitle">Confirm Action</h3>
+      <p id="confirmModalMessage">Are you sure you want to continue?</p>
+      <div class="modal-actions">
+        <button type="button" id="confirmModalCancel" class="btn btn-secondary btn-sm">Cancel</button>
+        <button type="button" id="confirmModalAccept" class="btn btn-danger btn-sm">Confirm</button>
+      </div>
+    </div>
+  </div>
+  <script src="/static/js/script.js"></script>
+</body>
+</html>`;
+}
+
+function renderErrorPage(res, ctx, code, title, message) {
+  return res.status(code).send(
+    renderLayout({
+      title: `${title} — BookBridge CSE`,
+      activePath: '',
+      user: ctx.user,
+      hasAdmin: ctx.hasAdmin,
+      csrf: ctx.sess.csrf_token,
+      flashes: popFlashes(ctx.sess),
+      bodyHtml: `<div class="container"><div class="error-wrap">
+        <div class="error-code">${esc(code)}</div>
+        <h1 style="font-size:1.85rem;">${esc(title)}</h1>
+        <p style="color:var(--ink-soft);margin-bottom:26px;">${esc(message)}</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+          <a href="/" class="btn btn-primary">Return Home</a>
+          <a href="/explore" class="btn btn-secondary">Explore CSE Books</a>
+        </div>
+      </div></div>`,
+    }),
+  );
+}
+
+app.use(async (req, res, next) => {
+  try {
+    const { data: sess } = getSession(req, res);
+    const info = await runBridge('get_user', { user_id: sess.user_id });
+    if (sess.user_id && !info.user) sess.user_id = null;
+    req.bb = { sess, user: info.user, hasAdmin: Boolean(info.has_admin) };
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+function requireLogin(req, res) {
+  if (!req.bb.user) {
+    flash(req.bb.sess, 'Please sign in to access this page.', 'warning');
+    res.redirect(`/student/login?next=${encodeURIComponent(req.originalUrl)}`);
+    return false;
+  }
+  return true;
+}
+
+function requireAdmin(req, res) {
+  if (!req.bb.user) {
+    flash(req.bb.sess, 'Please sign in with a librarian account.', 'warning');
+    res.redirect(`/librarian/login?next=${encodeURIComponent(req.originalUrl)}`);
+    return false;
+  }
+  if (req.bb.user.role !== 'admin') {
+    renderErrorPage(res, req.bb, 403, 'Access Restricted', 'You do not have permission to access this librarian resource.');
+    return false;
+  }
+  return true;
+}
+
+function checkCsrfOrAbort(req, res) {
+  if (!verifyCsrf(req, req.bb.sess)) {
+    renderErrorPage(res, req.bb, 400, 'Bad Request', 'Invalid or expired form token. Please refresh and try again.');
+    return false;
+  }
+  return true;
+}
+
+function handleUpload(fieldName) {
+  return (req, res, next) => {
+    upload.single(fieldName)(req, res, (err) => {
+      if (err) req.uploadError = err.message || 'Invalid image upload.';
+      next();
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Public CSE Library Routes
+// ---------------------------------------------------------------------------
+app.get('/', async (req, res, next) => {
+  try {
+    const data = await runBridge('home');
+    const booksHtml = data.featured_books
+      .map(
+        (b) => `<article class="book-card">
+          <a href="/books/${esc(b.book_id)}" class="book-cover-frame">${renderCoverHtml(b.title, b.author, b.category, b.cover_url, b.palette_bg, b.palette_ink)}</a>
+          <div class="book-card-body">
+            <div class="book-meta-line"><span>#${esc(b.book_id)}</span><span aria-hidden="true">&middot;</span><span class="status-text status-${esc(statusSlug(b.availability_status))}">${esc(b.availability_status)}</span></div>
+            <h3 class="book-card-title"><a href="/books/${esc(b.book_id)}">${esc(b.title)}</a></h3>
+            <p class="book-card-author">${esc(b.author)}</p>
+            <div class="copy-meta-line"><span class="tabular">${esc(b.available_copies)}/${esc(b.total_copies)} copies</span></div>
+            <div class="book-card-actions"><a href="/books/${esc(b.book_id)}" class="btn btn-secondary btn-sm">View Details</a></div>
+          </div>
+        </article>`,
+      )
+      .join('');
+
+    const catsHtml = data.categories
+      .map((cat, idx) => {
+        const cnt = Number(data.category_counts[cat] || 0);
+        return `<a href="/explore?category=${encodeURIComponent(cat)}" class="category-tile">
+          <span class="category-tile-num">${String(idx + 1).padStart(2, '0')}</span>
+          <span class="category-tile-name">${esc(cat)}</span>
+          <span class="category-tile-count tabular">${cnt} ${cnt === 1 ? 'book' : 'books'}</span>
+        </a>`;
+      })
+      .join('');
+
+    const recentExHtml = data.recent_exchanges.length
+      ? `<div class="mini-exchange-list">${data.recent_exchanges
+          .map(
+            (item) => `<article class="exchange-card-mini">
+              <div class="book-meta-line"><span>${esc(item.category)}</span><span aria-hidden="true">&middot;</span><span>${esc(item.condition)}</span></div>
+              <h4><a href="/exchange/${esc(item.listing_id)}">${esc(item.title)}</a></h4>
+              <p>${esc(item.author)} &mdash; listed by ${esc(item.owner_name)}</p>
+              <div style="margin-top:auto;"><a href="/exchange/${esc(item.listing_id)}" class="btn btn-secondary btn-sm">View Listing</a></div>
+            </article>`,
+          )
+          .join('')}</div>`
+      : '';
+
+    const ctaThird = req.bb.user?.role === 'admin'
+      ? '<a href="/librarian" class="btn btn-outline-light btn-lg">Librarian Dashboard</a>'
+      : req.bb.user
+        ? '<a href="/dashboard" class="btn btn-outline-light btn-lg">My Dashboard</a>'
+        : '<a href="/librarian/login" class="btn btn-outline-light btn-lg">Librarian Login</a>';
+
+    const bodyHtml = `
+      <section class="hero">
+        <img src="/static/images/cse_hero_library.jpg" alt="Computer Science and Engineering library shelves with textbooks" class="hero-bg">
+        <div class="hero-scrim" aria-hidden="true"></div>
+        <div class="container"><div class="hero-content">
+          <div class="hero-brand-lockup">
+            <h1 class="hero-project-title">BOOKBRIDGE</h1>
+            <p class="hero-project-tagline">DIGITAL PUBLIC LIBRARY &amp; BOOK EXCHANGE SYSTEM</p>
+            <p class="hero-subtitle">A CSE-focused platform for discovering, borrowing and exchanging technical books.</p>
+          </div>
+          <h2 class="hero-gateway-heading">Your Gateway to <em>Computer Science</em> Knowledge.</h2>
+          <p class="hero-desc">Explore curated CSE textbooks across 13 core engineering subjects, check live physical copy availability, submit borrowing requests, and exchange technical books with fellow students.</p>
+          <div class="hero-actions">
+            <a href="/explore" class="btn btn-light btn-lg">Explore CSE Books</a>
+            <a href="/exchange" class="btn btn-gold btn-lg">Book Exchange</a>
+            ${ctaThird}
+          </div>
+        </div></div>
+      </section>
+      <section class="stats-strip" aria-label="CSE Library statistics"><div class="container"><div class="stats-grid">
+        <div class="stat-cell"><span class="stat-num">${esc(data.stats.total_books)}</span><span class="stat-label">CSE Textbooks</span></div>
+        <div class="stat-cell"><span class="stat-num">${esc(data.stats.registered_students)}</span><span class="stat-label">Registered Students</span></div>
+        <div class="stat-cell"><span class="stat-num">${esc(data.stats.available_books)}</span><span class="stat-label">Available Titles</span></div>
+        <div class="stat-cell"><span class="stat-num">${esc(data.stats.successful_exchanges)}</span><span class="stat-label">Completed Exchanges</span></div>
+      </div></div></section>
+      <section class="section"><div class="container">
+        <div class="section-head">
+          <div><span class="eyebrow">Core Curriculum</span><h2 class="section-title">Featured CSE Textbooks</h2><p class="section-lead">Essential references in programming, algorithms, operating systems, databases, networks, software engineering, architecture, and AI.</p></div>
+          <a href="/explore" class="btn btn-secondary">Explore All Textbooks</a>
+        </div>
+        <div class="books-grid">${booksHtml}</div>
+      </div></section>
+      <section id="categories" class="section section-cream"><div class="container">
+        <div class="section-head"><div><span class="eyebrow">13 Specialised Subjects</span><h2 class="section-title">CSE Book Categories</h2><p class="section-lead">Browse our textbook collection organized strictly around Computer Science and Engineering coursework.</p></div></div>
+        <div class="categories-grid">${catsHtml}</div>
+      </div></section>
+      <section class="section"><div class="container">
+        <div class="section-head"><div><span class="eyebrow">Clear Workflow</span><h2 class="section-title">How BookBridge CSE Works</h2><p class="section-lead">Separate, transparent workflows for librarian-managed textbook borrowing and student-to-student textbook exchange.</p></div></div>
+        <div class="steps-grid">
+          <div class="step-card"><div class="step-num">01</div><h3>Search CSE Textbooks</h3><p>Filter by title, author, Book ID, availability status, or any of the 13 CSE subject categories.</p></div>
+          <div class="step-card"><div class="step-num">02</div><h3>Request &amp; Librarian Approval</h3><p>Students request a 14-day loan. The librarian approves, issues copies based on real inventory, and manages physical returns.</p></div>
+          <div class="step-card"><div class="step-num">03</div><h3>Exchange With Peers</h3><p>List personal technical textbooks you finished, accept incoming swap offers, and confirm completion once exchanged.</p></div>
+        </div>
+      </div></section>
+      <section class="section section-cream"><div class="container">
+        <div class="split-feature">
+          <div class="split-media"><img src="/static/images/community_exchange_readers.jpg" alt="Students exchanging CSE textbooks at a wooden table"></div>
+          <div>
+            <span class="eyebrow">Community CSE Book Exchange</span>
+            <h2 class="section-title">Share Technical Textbooks With Classmates</h2>
+            <p class="section-lead" style="margin-bottom:22px;">Finished a semester? List your clean CSE textbooks so juniors and peers can propose a direct swap — kept completely separate from official library loan records.</p>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;"><a href="/exchange" class="btn btn-primary">Browse Exchange Books</a><a href="/exchange/list" class="btn btn-secondary">List Your Textbook</a></div>
+          </div>
+        </div>
+        ${recentExHtml}
+      </div></section>`;
+
+    res.send(renderLayout({ title: 'BookBridge — CSE Digital Library & Community Book Exchange', activePath: '/', user: req.bb.user, hasAdmin: data.has_admin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+app.get('/explore', async (req, res, next) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const category = String(req.query.category || '').trim();
+    const availability = String(req.query.availability || '').trim();
+    const sort = String(req.query.sort || 'az').trim();
+    const data = await runBridge('list_books', { q, category, availability, sort });
+
+    const catOptions = data.categories.map((c) => `<option value="${esc(c)}"${category === c ? ' selected' : ''}>${esc(c)}</option>`).join('');
+    const availOptions = data.availability_statuses.map((s) => `<option value="${esc(s)}"${availability === s ? ' selected' : ''}>${esc(s)}</option>`).join('');
+
+    const gridHtml = data.books
+      .map((b) => `<article class="book-card">
+          <a href="${esc(b.detail_url)}" class="book-cover-frame">${renderCoverHtml(b.title, b.author, b.category, b.cover_url, b.palette_bg, b.palette_ink)}</a>
+          <div class="book-card-body">
+            <div class="book-meta-line"><span>#${esc(b.book_id)}</span><span aria-hidden="true">&middot;</span><span class="status-text status-${esc(statusSlug(b.availability_status))}">${esc(b.availability_status)}</span></div>
+            <h3 class="book-card-title"><a href="${esc(b.detail_url)}">${esc(b.title)}</a></h3>
+            <p class="book-card-author">${esc(b.author)}</p>
+            <div class="copy-meta-line"><span class="tabular">${esc(b.available_copies)}/${esc(b.total_copies)} copies available</span></div>
+            <div class="book-card-actions">
+              <a href="${esc(b.detail_url)}" class="btn btn-secondary btn-sm">View Details</a>
+              ${Number(b.available_copies) > 0 ? `<a href="${esc(b.detail_url)}" class="btn btn-primary btn-sm">Request Borrow</a>` : '<span class="btn btn-ghost btn-sm" aria-disabled="true">Unavailable</span>'}
+            </div>
+          </div>
+        </article>`)
+      .join('');
+
+    const bodyHtml = `
+      <section class="page-banner"><div class="container">
+        <span class="eyebrow">CSE Textbook Catalogue</span><h1>Explore CSE Books</h1>
+        <p>Search by title, author, category, or Book ID. Check real-time copy counts and submit a 14-day borrowing request.</p>
+      </div></section>
+      <section class="section" style="padding-top:36px;"><div class="container">
+        <form id="exploreFilterForm" class="filter-panel" method="get" action="/explore"><div class="filter-grid">
+          <div class="field"><label for="exploreSearchInput">Search Textbooks</label><div class="search-field-wrap"><input id="exploreSearchInput" type="search" name="q" value="${esc(q)}" class="input" placeholder="Title, author, category, or Book ID..." autocomplete="off"><button type="button" id="exploreSearchClear" class="search-clear-btn" aria-label="Clear search"${q ? '' : ' hidden'}>&times;</button></div></div>
+          <div class="field"><label for="exploreCategorySelect">CSE Category</label><select id="exploreCategorySelect" name="category" class="select"><option value="">All 13 Categories</option>${catOptions}</select></div>
+          <div class="field"><label for="exploreAvailabilitySelect">Availability</label><select id="exploreAvailabilitySelect" name="availability" class="select"><option value="">Any Status</option>${availOptions}</select></div>
+          <div class="field"><label for="exploreSortSelect">Sort By</label><select id="exploreSortSelect" name="sort" class="select">
+            <option value="az"${sort === 'az' ? ' selected' : ''}>Title (A–Z)</option>
+            <option value="za"${sort === 'za' ? ' selected' : ''}>Title (Z–A)</option>
+            <option value="id"${sort === 'id' ? ' selected' : ''}>Book ID</option>
+            <option value="newest"${sort === 'newest' ? ' selected' : ''}>Recently Added</option>
+            <option value="year"${sort === 'year' ? ' selected' : ''}>Publication Year</option>
+          </select></div>
+          <div><button type="submit" class="btn btn-primary" style="width:100%;">Search</button></div>
+        </div></form>
+        <div class="results-bar"><span id="exploreResultsCount" class="tabular">${data.count} ${data.count === 1 ? 'textbook' : 'textbooks'} found</span><button type="button" id="resetFiltersBtn" class="btn btn-secondary btn-sm">Clear Filters</button></div>
+        <div id="exploreBooksGrid" class="books-grid"${data.books.length ? '' : ' hidden'}>${gridHtml}</div>
+        <div id="exploreEmptyState" class="empty-state"${data.books.length ? ' hidden' : ''}><h3>No CSE textbooks match your filters</h3><p>Try clearing your search query or choosing another category.</p></div>
+      </div></section>`;
+
+    res.send(renderLayout({ title: 'Explore CSE Books — BookBridge', activePath: '/explore', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+app.get('/api/books', async (req, res, next) => {
+  try {
+    const data = await runBridge('list_books', { q: String(req.query.q || '').trim(), category: String(req.query.category || '').trim(), availability: String(req.query.availability || '').trim(), sort: String(req.query.sort || 'az').trim() });
+    res.json({ count: data.count, books: data.books });
+  } catch (err) { next(err); }
+});
+
+app.get('/books/:bookId', async (req, res, next) => {
+  try {
+    const bookId = Number(req.params.bookId);
+    if (!Number.isInteger(bookId) || bookId <= 0) return renderErrorPage(res, req.bb, 404, 'Page Not Found', 'The requested textbook could not be found.');
+    const data = await runBridge('book_details', { book_id: bookId, user_id: req.bb.user?.user_id || null });
+    if (data.error === 'not_found') return renderErrorPage(res, req.bb, 404, 'Page Not Found', 'The requested textbook could not be found.');
+    const b = data.book;
+    const ab = data.active_borrowing;
+    const csrf = req.bb.sess.csrf_token;
+    let actionHtml = '';
+    if (ab) {
+      actionHtml = `<h3>Active Borrowing Record</h3><p style="margin-bottom:14px;">You already have request <strong class="tabular">#${esc(ab.borrowing_id)}</strong> with status <strong class="status-text status-${esc(statusSlug(ab.status))}">${esc(ab.status)}</strong>${ab.due_date ? ` (due <span class="tabular">${esc(ab.due_date)}</span>)` : ''}.</p><a href="/my-books" class="btn btn-primary btn-sm">Open My Books</a>`;
+    } else if (Number(b.available_copies) > 0) {
+      if (req.bb.user) {
+        actionHtml = `<h3>Request to Borrow</h3><p style="font-size:0.9rem;color:var(--ink-soft);margin-bottom:14px;">Your request goes to the librarian queue. Once approved and physically issued, it appears under My Books with a 14-day due date.</p>
+          <form method="post" action="/books/${esc(b.book_id)}/borrow" class="form-stack"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><div class="field"><label for="borrowNotes">Notes (optional)</label><input id="borrowNotes" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, semester exam prep, or pickup note"></div><div><button type="submit" class="btn btn-primary">Request to Borrow</button></div></form>`;
+      } else {
+        const nextUrl = encodeURIComponent(`/books/${b.book_id}`);
+        actionHtml = `<h3>Ready to Borrow?</h3><p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in with your student account to request this CSE textbook.</p><div style="display:flex;gap:10px;flex-wrap:wrap;"><a href="/student/login?next=${nextUrl}" class="btn btn-primary">Student Login</a><a href="/student/register?next=${nextUrl}" class="btn btn-secondary">Student Register</a></div>`;
+      }
+    } else {
+      actionHtml = `<h3>Currently Unavailable</h3><p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">No physical copies are currently on the shelf. Check the student exchange for peer copies.</p><a href="/exchange?q=${encodeURIComponent(b.title)}" class="btn btn-secondary btn-sm">Check CSE Exchange</a>`;
+    }
+
+    const relatedHtml = data.related_books.length
+      ? `<div style="margin-top:64px;"><div class="section-head"><div><span class="eyebrow">More in ${esc(b.category)}</span><h2 class="section-title">Related Textbooks</h2></div></div><div class="books-grid">${data.related_books.map((r) => `<article class="book-card"><a href="/books/${esc(r.book_id)}" class="book-cover-frame">${renderCoverHtml(r.title, r.author, r.category, r.cover_url, r.palette_bg, r.palette_ink)}</a><div class="book-card-body"><h3 class="book-card-title"><a href="/books/${esc(r.book_id)}">${esc(r.title)}</a></h3><p class="book-card-author">${esc(r.author)}</p><div class="book-card-actions"><a href="/books/${esc(r.book_id)}" class="btn btn-secondary btn-sm">View Details</a></div></div></article>`).join('')}</div></div>`
+      : '';
+
+    const bodyHtml = `<section class="section" style="padding-top:34px;"><div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/explore">Explore Books</a><span>/</span><a href="/explore?category=${encodeURIComponent(b.category)}">${esc(b.category)}</a><span>/</span><span>${esc(b.title)}</span></nav>
+      <div class="detail-grid">
+        <div class="detail-cover">${renderCoverHtml(b.title, b.author, b.category, b.cover_url, b.palette_bg, b.palette_ink, false)}</div>
+        <div>
+          <span class="eyebrow">Book #${esc(b.book_id)} &middot; ${esc(b.category)}</span>
+          <h1 class="detail-title">${esc(b.title)}</h1>
+          <p class="detail-author">by ${esc(b.author)}</p>
+          <p style="font-size:1.02rem;line-height:1.7;">${esc(b.description)}</p>
+          <div class="detail-specs">
+            <div><span class="spec-label">Availability</span><span class="spec-value status-text status-${esc(statusSlug(b.availability_status))}">${esc(b.availability_status)}</span></div>
+            <div><span class="spec-label">Copies Available</span><span class="spec-value tabular">${esc(b.available_copies)} of ${esc(b.total_copies)}</span></div>
+            <div><span class="spec-label">Publisher</span><span class="spec-value">${esc(b.publisher || '—')}</span></div>
+            <div><span class="spec-label">Publication Year</span><span class="spec-value tabular">${esc(b.publication_year || '—')}</span></div>
+            <div><span class="spec-label">ISBN</span><span class="spec-value tabular">${esc(b.isbn || '—')}</span></div>
+            <div><span class="spec-label">Loan Period</span><span class="spec-value">14 days (librarian-issued)</span></div>
+          </div>
+          <div class="action-panel">${actionHtml}</div>
+        </div>
+      </div>${relatedHtml}
+    </div></section>`;
+    res.send(renderLayout({ title: `${b.title} — BookBridge CSE`, activePath: '/explore', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+app.post('/books/:bookId/borrow', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const bookId = Number(req.params.bookId);
+    const result = await runBridge('borrow_book', { book_id: bookId, user_id: req.bb.user.user_id, notes: req.body.notes || '' });
+    flash(req.bb.sess, result.message || 'Could not submit request.', result.ok ? 'success' : 'error');
+    return res.redirect(result.ok ? '/my-books' : `/books/${bookId}`);
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------------------------
+// Community CSE Exchange Routes
+// ---------------------------------------------------------------------------
+app.get('/exchange', async (req, res, next) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const category = String(req.query.category || '').trim();
+    const condition = String(req.query.condition || '').trim();
+    const data = await runBridge('exchange_list', { q, category, condition });
+    const catOpts = data.categories.map((c) => `<option value="${esc(c)}"${category === c ? ' selected' : ''}>${esc(c)}</option>`).join('');
+    const condOpts = data.conditions.map((c) => `<option value="${esc(c)}"${condition === c ? ' selected' : ''}>${esc(c)}</option>`).join('');
+    const cardsHtml = data.listings
+      .map((item) => {
+        const isOwn = req.bb.user && Number(req.bb.user.user_id) === Number(item.user_id);
+        return `<article class="book-card">
+          <a href="/exchange/${esc(item.listing_id)}" class="book-cover-frame">${renderCoverHtml(item.title, item.author, item.category, item.cover_url, item.palette_bg, item.palette_ink)}</a>
+          <div class="book-card-body">
+            <div class="book-meta-line"><span>${esc(item.category)}</span><span aria-hidden="true">&middot;</span><span>${esc(item.condition)}</span></div>
+            <h3 class="book-card-title"><a href="/exchange/${esc(item.listing_id)}">${esc(item.title)}</a></h3>
+            <p class="book-card-author">${esc(item.author)}</p>
+            <div class="copy-meta-line"><span>Shared by ${esc(item.owner_name)}</span></div>
+            <div class="book-card-actions"><a href="/exchange/${esc(item.listing_id)}" class="btn ${isOwn ? 'btn-ghost' : 'btn-primary'} btn-sm">${isOwn ? 'Your Listing' : 'Request Exchange'}</a></div>
+          </div>
+        </article>`;
+      })
+      .join('');
+    const bodyHtml = `
+      <section class="page-banner"><div class="container"><div class="banner-row">
+        <div><span class="eyebrow">Peer-to-Peer CSE Sharing</span><h1>CSE Book Exchange</h1><p>Browse technical textbooks shared by classmates, offer one from your own shelf, and confirm together after the physical swap.</p></div>
+        <div><a href="/exchange/list" class="btn btn-primary btn-lg">List Your Textbook</a></div>
+      </div></div></section>
+      <section class="section" style="padding-top:36px;"><div class="container">
+        <form class="filter-panel" method="get" action="/exchange"><div class="filter-grid filter-grid-exchange">
+          <div class="field"><label for="exchangeSearch">Search Textbooks</label><input id="exchangeSearch" type="search" name="q" value="${esc(q)}" class="input" placeholder="Title, author, or CSE category"></div>
+          <div class="field"><label for="exchangeCategory">CSE Category</label><select id="exchangeCategory" name="category" class="select"><option value="">All Categories</option>${catOpts}</select></div>
+          <div class="field"><label for="exchangeCondition">Condition</label><select id="exchangeCondition" name="condition" class="select"><option value="">Any Condition</option>${condOpts}</select></div>
+          <div style="display:flex;gap:8px;"><button type="submit" class="btn btn-primary">Filter</button><a href="/exchange" class="btn btn-secondary">Clear</a></div>
+        </div></form>
+        <div class="results-bar"><span class="tabular">${data.listings.length} ${data.listings.length === 1 ? 'listing' : 'listings'} available</span><a href="/my-exchange">Manage My Exchanges &rarr;</a></div>
+        ${data.listings.length ? `<div class="books-grid">${cardsHtml}</div>` : '<div class="empty-state"><h3>No CSE exchange listings match right now</h3><p>Clear your filters or share a textbook from your shelf.</p><div style="margin-top:16px;"><a href="/exchange/list" class="btn btn-primary">List Your Textbook</a></div></div>'}
+      </div></section>`;
+    res.send(renderLayout({ title: 'CSE Book Exchange — BookBridge', activePath: '/exchange', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+function renderExchangeNewForm(csrf, categories, conditions, form = {}) {
+  const catOpts = categories.map((c) => `<option value="${esc(c)}"${form.category === c ? ' selected' : ''}>${esc(c)}</option>`).join('');
+  const condOpts = conditions.map((c) => `<option value="${esc(c)}"${(form.condition || 'Good') === c ? ' selected' : ''}>${esc(c)}</option>`).join('');
+  return `<section class="page-banner"><div class="container"><span class="eyebrow">CSE Book Exchange</span><h1>List a CSE Textbook for Exchange</h1><p>Share details about a technical textbook from your personal shelf so fellow students can propose a trade.</p></div></section>
+  <section class="section" style="padding-top:36px;"><div class="container" style="max-width:740px;"><div class="panel">
+    <form method="post" action="/exchange/list" enctype="multipart/form-data" class="form-stack">
+      <input type="hidden" name="csrf_token" value="${esc(csrf)}">
+      <div class="form-row-2">
+        <div class="field"><label for="exTitle">Book Title *</label><input id="exTitle" type="text" name="title" class="input" required maxlength="180" value="${esc(form.title || '')}" placeholder="e.g., Clean Code"></div>
+        <div class="field"><label for="exAuthor">Author *</label><input id="exAuthor" type="text" name="author" class="input" required maxlength="140" value="${esc(form.author || '')}" placeholder="e.g., Robert C. Martin"></div>
+      </div>
+      <div class="form-row-2">
+        <div class="field"><label for="exCategory">CSE Category *</label><select id="exCategory" name="category" class="select" required><option value="">Choose a CSE category</option>${catOpts}</select></div>
+        <div class="field"><label for="exCondition">Book Condition *</label><select id="exCondition" name="condition" class="select" required>${condOpts}</select></div>
+      </div>
+      <div class="field"><label for="exDesc">Description *</label><textarea id="exDesc" name="description" class="textarea" required maxlength="1500" placeholder="Edition notes, highlights, or condition details">${esc(form.description || '')}</textarea></div>
+      <div class="field"><label for="exPref">Preferred Exchange Book (optional)</label><input id="exPref" type="text" name="preferred_exchange" class="input" maxlength="200" value="${esc(form.preferred_exchange || '')}" placeholder="e.g., Operating System Concepts or Grokking Algorithms"></div>
+      <div class="field"><label for="exImage">Book Cover (optional, PNG/JPG/WEBP up to 5 MB)</label><input id="exImage" type="file" name="image" class="input" accept=".png,.jpg,.jpeg,.webp" data-preview-target="exchangeCoverPreview"><img id="exchangeCoverPreview" class="upload-preview" alt="Selected cover preview" hidden></div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;"><button type="submit" class="btn btn-primary btn-lg">Publish Exchange Listing</button><a href="/exchange" class="btn btn-secondary btn-lg">Cancel</a></div>
+    </form>
+  </div></div></section>`;
+}
+
+app.get('/exchange/list', async (req, res, next) => {
+  try {
+    if (!requireLogin(req, res)) return;
+    const meta = await runBridge('meta');
+    res.send(renderLayout({ title: 'List Textbook — BookBridge Exchange', activePath: '/exchange', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderExchangeNewForm(req.bb.sess.csrf_token, meta.categories, meta.conditions) }));
+  } catch (err) { next(err); }
+});
+
+app.post('/exchange/list', handleUpload('image'), async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    if (req.uploadError) {
+      flash(req.bb.sess, req.uploadError, 'error');
+      const meta = await runBridge('meta');
+      return res.status(400).send(renderLayout({ title: 'List Textbook — BookBridge Exchange', activePath: '/exchange', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderExchangeNewForm(req.bb.sess.csrf_token, meta.categories, meta.conditions, req.body || {}) }));
+    }
+    const result = await runBridge('exchange_create', { user_id: req.bb.user.user_id, ...req.body, image_name: req.file?.originalname || '', image_b64: req.file ? req.file.buffer.toString('base64') : '' });
+    if (result.ok) { flash(req.bb.sess, result.message, 'success'); return res.redirect(`/exchange/${result.listing_id}`); }
+    flash(req.bb.sess, result.message || 'Could not publish listing.', 'error');
+    const meta = await runBridge('meta');
+    return res.status(400).send(renderLayout({ title: 'List Textbook — BookBridge Exchange', activePath: '/exchange', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderExchangeNewForm(req.bb.sess.csrf_token, meta.categories, meta.conditions, req.body || {}) }));
+  } catch (err) { next(err); }
+});
+
+app.get('/exchange/:listingId', async (req, res, next) => {
+  try {
+    const lid = Number(req.params.listingId);
+    if (!Number.isInteger(lid) || lid <= 0) return renderErrorPage(res, req.bb, 404, 'Listing Not Found', 'This exchange listing could not be found.');
+    const data = await runBridge('exchange_details', { listing_id: lid, user_id: req.bb.user?.user_id || null });
+    if (data.error === 'not_found') return renderErrorPage(res, req.bb, 404, 'Listing Not Found', 'This exchange listing could not be found.');
+    const l = data.listing;
+    const csrf = req.bb.sess.csrf_token;
+    const isOwner = req.bb.user && Number(req.bb.user.user_id) === Number(l.user_id);
+    let actionHtml = '';
+    if (isOwner) {
+      actionHtml = `<h3>This Is Your Listing</h3><p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Review incoming offers and confirm completed exchanges from your dashboard.</p><a href="/my-exchange" class="btn btn-primary btn-sm">Open My Exchange</a>`;
+    } else if (data.existing_request) {
+      actionHtml = `<h3>Exchange Request Sent</h3><p style="margin-bottom:14px;">Your request status is <strong class="status-text status-${esc(statusSlug(data.existing_request.status))}">${esc(data.existing_request.status)}</strong>.</p><a href="/my-exchange" class="btn btn-primary btn-sm">Track in My Exchange</a>`;
+    } else if (l.status !== 'Available') {
+      actionHtml = `<h3>No Longer Available</h3><p style="font-size:0.92rem;color:var(--ink-soft);margin:0;">This textbook is reserved in another swap or has already been exchanged.</p>`;
+    } else if (!req.bb.user) {
+      const nextUrl = encodeURIComponent(`/exchange/${l.listing_id}`);
+      actionHtml = `<h3>Interested in This Textbook?</h3><p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in to send an exchange proposal to ${esc(l.owner_name)}.</p><div style="display:flex;gap:10px;flex-wrap:wrap;"><a href="/student/login?next=${nextUrl}" class="btn btn-primary">Student Login</a><a href="/student/register?next=${nextUrl}" class="btn btn-secondary">Student Register</a></div>`;
+    } else {
+      const myOpts = data.my_listings.map((m) => `<option value="${esc(m.listing_id)}">${esc(m.title)} — ${esc(m.author)} (${esc(m.condition)})</option>`).join('');
+      actionHtml = `<h3>Request an Exchange</h3><form method="post" action="/exchange/${esc(l.listing_id)}" class="form-stack"><input type="hidden" name="csrf_token" value="${esc(csrf)}">
+        <div class="field"><label for="offeredBook">Offer One of Your Textbooks (optional)</label><select id="offeredBook" name="offered_book_id" class="select"><option value="">No specific listing attached yet</option>${myOpts}</select></div>
+        <div class="field"><label for="exchangeMsg">Message to ${esc(l.owner_name)}</label><textarea id="exchangeMsg" name="message" class="textarea" maxlength="600" placeholder="Hi! I would love to swap textbooks after classes."></textarea></div>
+        <div><button type="submit" class="btn btn-primary">Send Exchange Request</button></div></form>`;
+    }
+    const reportHtml = req.bb.user && !isOwner
+      ? `<details style="margin-top:20px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 16px;background:var(--surface);"><summary style="cursor:pointer;font-size:0.86rem;font-weight:600;color:var(--ink-soft);">Report this listing for librarian review</summary><form method="post" action="/exchange/${esc(l.listing_id)}/report" class="form-stack" style="margin-top:12px;"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><div class="field"><label for="reportReason">Reason</label><input id="reportReason" type="text" name="reason" class="input" maxlength="300" required></div><div><button type="submit" class="btn btn-secondary btn-sm">Submit Report</button></div></form></details>`
+      : '';
+    const bodyHtml = `<section class="section" style="padding-top:34px;"><div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/exchange">Book Exchange</a><span>/</span><span>${esc(l.title)}</span></nav>
+      <div class="detail-grid">
+        <div class="detail-cover">${renderCoverHtml(l.title, l.author, l.category, l.cover_url, l.palette_bg, l.palette_ink, false)}</div>
+        <div><span class="eyebrow">CSE Exchange &middot; ${esc(l.category)}</span><h1 class="detail-title">${esc(l.title)}</h1><p class="detail-author">by ${esc(l.author)}</p><p style="font-size:1.02rem;line-height:1.7;">${esc(l.description)}</p>
+          <div class="detail-specs">
+            <div><span class="spec-label">Shared By</span><span class="spec-value">${esc(l.owner_name)}</span></div>
+            <div><span class="spec-label">Condition</span><span class="spec-value">${esc(l.condition)}</span></div>
+            <div><span class="spec-label">Status</span><span class="spec-value status-text status-${esc(statusSlug(l.status))}">${esc(l.status)}</span></div>
+            <div><span class="spec-label">Preferred Exchange</span><span class="spec-value">${esc(l.preferred_exchange || 'Open to offers')}</span></div>
+          </div><div class="action-panel">${actionHtml}</div>${reportHtml}
+        </div>
+      </div>
+    </div></section>`;
+    res.send(renderLayout({ title: `${l.title} — BookBridge Exchange`, activePath: '/exchange', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+app.post('/exchange/:listingId', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const lid = Number(req.params.listingId);
+    const result = await runBridge('exchange_request', { listing_id: lid, user_id: req.bb.user.user_id, offered_book_id: req.body.offered_book_id || '', message: req.body.message || '' });
+    flash(req.bb.sess, result.message || 'Could not send request.', result.ok ? 'success' : 'error');
+    return res.redirect(result.ok ? '/my-exchange' : `/exchange/${lid}`);
+  } catch (err) { next(err); }
+});
+
+app.post('/exchange/:listingId/report', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const lid = Number(req.params.listingId);
+    const result = await runBridge('exchange_report', { listing_id: lid, user_id: req.bb.user.user_id, reason: req.body.reason || '' });
+    flash(req.bb.sess, result.message || 'Could not report listing.', result.ok ? 'success' : 'error');
+    return res.redirect(`/exchange/${lid}`);
+  } catch (err) { next(err); }
+});
+
+app.post('/exchange/requests/:requestId/respond', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const result = await runBridge('exchange_respond', { request_id: Number(req.params.requestId), user_id: req.bb.user.user_id, action: req.body.action || '' });
+    if (result.status === 403) return renderErrorPage(res, req.bb, 403, 'Access Restricted', result.message);
+    flash(req.bb.sess, result.message || 'Could not update request.', result.ok ? 'success' : 'error');
+    return res.redirect('/my-exchange');
+  } catch (err) { next(err); }
+});
+
+app.post('/exchange/requests/:requestId/confirm', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const result = await runBridge('exchange_confirm', { request_id: Number(req.params.requestId), user_id: req.bb.user.user_id });
+    if (result.status === 403) return renderErrorPage(res, req.bb, 403, 'Access Restricted', result.message);
+    flash(req.bb.sess, result.message || 'Could not confirm exchange.', result.ok ? 'success' : 'error');
+    return res.redirect('/my-exchange');
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------------------------
+// Separate Student & Librarian Authentication Routes
+// ---------------------------------------------------------------------------
+function renderStudentRegisterForm(csrf, form = {}) {
+  return `<div class="auth-wrap" style="max-width:540px;"><div class="auth-card">
+    <span class="eyebrow">Join BookBridge CSE</span><h1>Student Registration</h1>
+    <p class="auth-sub">Create your account to request CSE textbooks and exchange technical books with classmates.</p>
+    <form method="post" action="/student/register" class="form-stack">
+      <input type="hidden" name="csrf_token" value="${esc(csrf)}">
+      <div class="field"><label for="regName">Full Name *</label><input id="regName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="${esc(form.full_name || '')}" placeholder="Your full name"></div>
+      <div class="field"><label for="regEmail">Email Address *</label><input id="regEmail" type="email" name="email" class="input" required maxlength="160" autocomplete="email" value="${esc(form.email || '')}" placeholder="student@example.edu"></div>
+      <div class="field"><label for="regPhone">Phone Number (optional)</label><input id="regPhone" type="tel" name="phone" class="input" maxlength="20" value="${esc(form.phone || '')}" placeholder="+91 98765 43210"></div>
+      <div class="form-row-2">
+        <div class="field"><label for="regPassword">Password *</label><input id="regPassword" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></div>
+        <div class="field"><label for="regConfirm">Confirm Password *</label><input id="regConfirm" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password" placeholder="Repeat password"></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Register as Student</button>
+    </form>
+    <div class="auth-footer">Already registered? <a href="/student/login"><strong>Student Login</strong></a></div>
+  </div></div>`;
+}
+
+function renderStudentLoginForm(csrf, email = '') {
+  return `<div class="auth-wrap"><div class="auth-card">
+    <span class="eyebrow">Student Portal</span><h1>Student Login</h1>
+    <p class="auth-sub">Sign in to browse CSE textbooks, submit borrowing requests, and exchange books with fellow students.</p>
+    <form method="post" action="/student/login" class="form-stack">
+      <input type="hidden" name="csrf_token" value="${esc(csrf)}">
+      <div class="field"><label for="studentEmail">Email Address</label><input id="studentEmail" type="email" name="email" class="input" required autocomplete="email" value="${esc(email)}" placeholder="student@example.edu"></div>
+      <div class="field"><label for="studentPassword">Password</label><input id="studentPassword" type="password" name="password" class="input" required autocomplete="current-password" placeholder="Enter your password"></div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Sign In as Student</button>
+    </form>
+    <div class="auth-footer">New CSE student? <a href="/student/register"><strong>Create a student account</strong></a><div style="margin-top:10px;font-size:0.84rem;">Library staff? <a href="/librarian/login">Go to Librarian Login</a></div></div>
+  </div></div>`;
+}
+
+function renderLibrarianLoginForm(csrf, identifier = '', hasAdmin = true) {
+  return `<div class="auth-wrap"><div class="auth-card" style="border-top:3px solid var(--forest);">
+    <span class="eyebrow">Administrator Access</span><h1>Librarian Login</h1>
+    <p class="auth-sub">Sign in with your administrator email or username to manage CSE textbooks, physical availability, borrow requests, and returns.</p>
+    <form method="post" action="/librarian/login" class="form-stack">
+      <input type="hidden" name="csrf_token" value="${esc(csrf)}">
+      <div class="field"><label for="libIdentifier">Email or Username</label><input id="libIdentifier" type="text" name="identifier" class="input" required autocomplete="username" value="${esc(identifier)}" placeholder="librarian@example.edu or username"></div>
+      <div class="field"><label for="libPassword">Password</label><input id="libPassword" type="password" name="password" class="input" required autocomplete="current-password" placeholder="Enter your password"></div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Sign In to Librarian Console</button>
+    </form>
+    <div class="auth-footer">${!hasAdmin ? 'First-time administrator? <a href="/admin/setup"><strong>Complete Librarian Setup</strong></a><br>' : ''}<span style="display:inline-block;margin-top:8px;font-size:0.84rem;">Student looking for textbooks? <a href="/student/login">Go to Student Login</a></span></div>
+  </div></div>`;
+}
+
+app.get(['/student/register', '/register'], (req, res) => {
+  if (req.bb.user) return res.redirect(req.bb.user.role === 'admin' ? '/librarian' : '/dashboard');
+  res.send(renderLayout({ title: 'Student Registration — BookBridge CSE', activePath: '/student/register', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderStudentRegisterForm(req.bb.sess.csrf_token) }));
+});
+
+app.post(['/student/register', '/register'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res)) return;
+    const result = await runBridge('register', req.body || {});
+    if (result.ok) {
+      const nextSess = rotateSession(res, req, result.user.user_id);
+      flash(nextSess, result.message, 'success');
+      return res.redirect(safeNext(req.query.next, '/dashboard'));
+    }
+    flash(req.bb.sess, result.message || 'Registration failed.', 'error');
+    return res.status(400).send(renderLayout({ title: 'Student Registration — BookBridge CSE', activePath: '/student/register', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderStudentRegisterForm(req.bb.sess.csrf_token, req.body || {}) }));
+  } catch (err) { next(err); }
+});
+
+app.get(['/student/login', '/login'], (req, res) => {
+  if (req.bb.user) return res.redirect(req.bb.user.role === 'admin' ? '/librarian' : '/dashboard');
+  res.send(renderLayout({ title: 'Student Login — BookBridge CSE', activePath: '/student/login', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderStudentLoginForm(req.bb.sess.csrf_token) }));
+});
+
+app.post(['/student/login', '/login'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res)) return;
+    const result = await runBridge('login', req.body || {});
+    if (result.ok) {
+      const nextSess = rotateSession(res, req, result.user.user_id);
+      flash(nextSess, result.message, 'success');
+      return res.redirect(safeNext(req.query.next, result.user.role === 'admin' ? '/librarian' : '/dashboard'));
+    }
+    flash(req.bb.sess, result.message || 'Invalid credentials.', 'error');
+    return res.status(401).send(renderLayout({ title: 'Student Login — BookBridge CSE', activePath: '/student/login', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderStudentLoginForm(req.bb.sess.csrf_token, req.body?.email || '') }));
+  } catch (err) { next(err); }
+});
+
+app.get(['/librarian/login', '/admin/login'], (req, res) => {
+  if (req.bb.user) {
+    if (req.bb.user.role === 'admin') return res.redirect('/librarian');
+    flash(req.bb.sess, 'You are signed in as a student. Sign out first to access Librarian Login.', 'warning');
+    return res.redirect('/dashboard');
+  }
+  res.send(renderLayout({ title: 'Librarian Login — BookBridge CSE', activePath: '/librarian/login', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderLibrarianLoginForm(req.bb.sess.csrf_token, '', req.bb.hasAdmin) }));
+});
+
+app.post(['/librarian/login', '/admin/login'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res)) return;
+    const result = await runBridge('librarian_login', req.body || {});
+    if (result.ok) {
+      const nextSess = rotateSession(res, req, result.user.user_id);
+      flash(nextSess, result.message, 'success');
+      return res.redirect(safeNext(req.query.next, '/librarian'));
+    }
+    flash(req.bb.sess, result.message || 'Invalid librarian credentials.', 'error');
+    return res.status(401).send(renderLayout({ title: 'Librarian Login — BookBridge CSE', activePath: '/librarian/login', user: null, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderLibrarianLoginForm(req.bb.sess.csrf_token, req.body?.identifier || '', req.bb.hasAdmin) }));
+  } catch (err) { next(err); }
+});
+
+app.post(['/logout', '/student/logout', '/librarian/logout', '/admin/logout'], (req, res) => {
+  if (!checkCsrfOrAbort(req, res)) return;
+  const old = parseCookies(req)[SESSION_COOKIE];
+  if (old) sessions.delete(old);
+  clearSessionCookie(res, req);
+  const nextSess = rotateSession(res, req, null);
+  flash(nextSess, 'You have been signed out.', 'success');
+  return res.redirect('/');
+});
+
+// ---------------------------------------------------------------------------
+// Student Dashboard Routes
+// ---------------------------------------------------------------------------
+async function renderDashboard(req, res, tab, activePath) {
+  if (!requireLogin(req, res)) return;
+  const data = await runBridge('dashboard', { user_id: req.bb.user.user_id });
+  const csrf = req.bb.sess.csrf_token;
+  let contentHtml = '';
+
+  if (tab === 'overview') {
+    const activeRows = data.active_borrowings
+      .map((b) => `<tr><td><a href="/books/${esc(b.book_id)}"><strong>${esc(b.title)}</strong></a><br><small style="color:var(--ink-faint);">${esc(b.author)}</small></td><td class="tabular">${esc(b.request_date)}</td><td class="tabular">${esc(b.borrow_date || '—')}</td><td class="tabular">${esc(b.due_date || '—')}</td><td><span class="status-text status-${esc(statusSlug(b.status))}">${esc(b.status)}</span></td></tr>`)
+      .join('');
+    contentHtml = `
+      <div class="kpi-grid">
+        <div class="kpi-card"><span class="kpi-label">Issued Textbooks</span><span class="kpi-value">${data.issued_borrowings.length}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Pending Requests</span><span class="kpi-value">${data.pending_borrowings.length}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Returned Books</span><span class="kpi-value">${data.reading_history.length}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Exchange Listings</span><span class="kpi-value">${data.listings.length}</span></div>
+      </div>
+      <div class="panel"><div class="panel-head"><h2>Currently Issued &amp; Pending Library Books</h2><a href="/my-books" class="btn btn-secondary btn-sm">Open My Books</a></div>
+        ${activeRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Book</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr></thead><tbody>${activeRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">No active borrowed books or pending requests. <a href="/explore">Explore CSE textbooks</a> to submit a request.</p>'}
+      </div>
+      <div class="panel"><div class="panel-head"><h2>Exchange Summary</h2><a href="/my-exchange" class="btn btn-secondary btn-sm">Manage Exchanges</a></div>
+        <p style="color:var(--ink-soft);margin:0;">You have <strong class="tabular">${data.incoming.length}</strong> incoming and <strong class="tabular">${data.outgoing.length}</strong> outgoing exchange requests across <strong class="tabular">${data.listings.length}</strong> personal textbook listings.</p>
+      </div>`;
+  } else if (tab === 'library') {
+    const activeRows = data.active_borrowings
+      .map((b) => `<tr><td class="tabular">#${esc(b.borrowing_id)}</td><td><a href="/books/${esc(b.book_id)}"><strong>${esc(b.title)}</strong></a><br><small style="color:var(--ink-faint);">${esc(b.author)} &middot; ${esc(b.category)}</small></td><td class="tabular">${esc(b.request_date)}</td><td class="tabular">${esc(b.borrow_date || '—')}</td><td class="tabular">${esc(b.due_date || '—')}</td><td><span class="status-text status-${esc(statusSlug(b.status))}">${esc(b.status)}</span></td></tr>`)
+      .join('');
+    const histRows = data.reading_history
+      .map((b) => `<tr><td><a href="/books/${esc(b.book_id)}"><strong>${esc(b.title)}</strong></a><br><small style="color:var(--ink-faint);">${esc(b.author)}</small></td><td class="tabular">${esc(b.borrow_date || b.request_date)}</td><td class="tabular">${esc(b.return_date || '—')}</td><td><span class="status-text status-returned">${esc(b.status)}</span></td></tr>`)
+      .join('');
+    contentHtml = `
+      <div class="panel"><div class="panel-head"><h2>Currently Borrowed &amp; Pending Requests</h2><a href="/explore" class="btn btn-primary btn-sm">Request Another Textbook</a></div>
+        ${activeRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Textbook</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr></thead><tbody>${activeRows}</tbody></table></div><p style="font-size:0.84rem;color:var(--ink-faint);margin:14px 0 0;">Returns are verified and marked complete by the librarian when the physical textbook is handed back.</p>` : '<p style="color:var(--ink-soft);margin:0;">No active issued books or pending requests right now.</p>'}
+      </div>
+      <div class="panel"><div class="panel-head"><h2>Returned Books History</h2></div>
+        ${histRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Textbook</th><th>Issued</th><th>Returned</th><th>Status</th></tr></thead><tbody>${histRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">Returned textbooks will appear here once processed by the librarian.</p>'}
+      </div>`;
+  } else if (tab === 'exchange') {
+    const listRows = data.listings
+      .map((l) => `<tr><td><a href="/exchange/${esc(l.listing_id)}"><strong>${esc(l.title)}</strong></a><br><small style="color:var(--ink-faint);">${esc(l.author)}</small></td><td>${esc(l.category)}</td><td>${esc(l.condition)}</td><td>${esc(l.preferred_exchange || 'Open to offers')}</td><td><span class="status-text status-${esc(statusSlug(l.status))}">${esc(l.status)}</span></td></tr>`)
+      .join('');
+    const inRows = data.incoming
+      .map((r) => {
+        let actHtml = '<span style="font-size:0.8rem;color:var(--ink-faint);">—</span>';
+        if (r.status === 'Pending') {
+          actHtml = `<form method="post" action="/exchange/requests/${esc(r.request_id)}/respond" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="action" value="accept"><button type="submit" class="btn btn-primary btn-sm">Accept</button></form>
+                     <form method="post" action="/exchange/requests/${esc(r.request_id)}/respond" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="action" value="reject"><button type="submit" class="btn btn-secondary btn-sm">Reject</button></form>`;
+        } else if (r.status === 'Accepted' && !r.owner_confirmed) {
+          actHtml = `<form method="post" action="/exchange/requests/${esc(r.request_id)}/confirm" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-gold btn-sm">Confirm Completed</button></form>`;
+        } else if (r.status === 'Accepted') {
+          actHtml = '<span style="font-size:0.8rem;color:var(--ink-faint);">Waiting for student</span>';
+        }
+        return `<tr><td><strong>${esc(r.listing_title)}</strong></td><td>${esc(r.requester_name)}<br><small style="color:var(--ink-faint);">${esc(r.request_date)}</small></td><td>${esc(r.offered_title || 'Not specified')}</td><td style="max-width:220px;">${esc(r.message || '—')}</td><td><span class="status-text status-${esc(statusSlug(r.status))}">${esc(r.status)}</span>${r.status === 'Accepted' ? `<br><small style="color:var(--ink-faint);">Owner: ${r.owner_confirmed ? 'Yes' : 'Pending'} &middot; Student: ${r.requester_confirmed ? 'Yes' : 'Pending'}</small>` : ''}</td><td><div class="table-actions">${actHtml}</div></td></tr>`;
+      })
+      .join('');
+    const outRows = data.outgoing
+      .map((r) => {
+        let actHtml = '<span style="font-size:0.8rem;color:var(--ink-faint);">—</span>';
+        if (r.status === 'Accepted' && !r.requester_confirmed) {
+          actHtml = `<form method="post" action="/exchange/requests/${esc(r.request_id)}/confirm" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-gold btn-sm">Confirm Completed</button></form>`;
+        } else if (r.status === 'Accepted') {
+          actHtml = '<span style="font-size:0.8rem;color:var(--ink-faint);">Waiting for owner</span>';
+        }
+        return `<tr><td><strong>${esc(r.listing_title)}</strong></td><td>${esc(r.owner_name)}</td><td>${esc(r.offered_title || 'Not specified')}</td><td class="tabular">${esc(r.request_date)}</td><td><span class="status-text status-${esc(statusSlug(r.status))}">${esc(r.status)}</span>${r.status === 'Accepted' ? `<br><small style="color:var(--ink-faint);">Owner: ${r.owner_confirmed ? 'Yes' : 'Pending'} &middot; You: ${r.requester_confirmed ? 'Yes' : 'Pending'}</small>` : ''}</td><td>${actHtml}</td></tr>`;
+      })
+      .join('');
+    contentHtml = `
+      <div class="panel"><div class="panel-head"><h2>My Exchange Listings</h2><a href="/exchange/list" class="btn btn-primary btn-sm">List Your Textbook</a></div>${listRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Textbook</th><th>Category</th><th>Condition</th><th>Preferred Exchange</th><th>Status</th></tr></thead><tbody>${listRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">You have not listed any personal CSE textbooks for exchange yet.</p>'}</div>
+      <div class="panel"><div class="panel-head"><h2>Incoming Exchange Requests</h2></div>${inRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Listed Book</th><th>Student</th><th>Offered Book</th><th>Message</th><th>Status</th><th>Action</th></tr></thead><tbody>${inRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">No incoming exchange requests yet.</p>'}</div>
+      <div class="panel"><div class="panel-head"><h2>Outgoing Exchange Requests</h2></div>${outRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Requested Book</th><th>Owner</th><th>Your Offered Book</th><th>Date</th><th>Status</th><th>Action</th></tr></thead><tbody>${outRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">You have not sent any exchange requests yet.</p>'}</div>`;
+  } else {
+    contentHtml = `<div class="panel" style="max-width:600px;"><div class="panel-head"><h2>Student Profile</h2></div>
+      <form method="post" action="/profile" class="form-stack">
+        <input type="hidden" name="csrf_token" value="${esc(csrf)}">
+        <div class="field"><label for="profName">Full Name</label><input id="profName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="${esc(req.bb.user.full_name)}"></div>
+        <div class="field"><label for="profEmail">Email Address</label><input id="profEmail" type="email" class="input" value="${esc(req.bb.user.email)}" disabled><span class="field-hint">Email addresses are linked to your borrowing and exchange history.</span></div>
+        <div class="field"><label for="profPhone">Phone Number</label><input id="profPhone" type="tel" name="phone" class="input" maxlength="20" value="${esc(req.bb.user.phone || '')}" placeholder="+91 98765 43210"></div>
+        <div><button type="submit" class="btn btn-primary">Save Changes</button></div>
       </form></div>`;
   }
 
-  const st = d.stats;
-  res.send(page(ctx, 'Librarian Console — BookBridge', `<section class="page-header"><div class="container"><p class="section-kicker">Librarian Console · ${esc(ctx.librarian.staff_id)}</p><h1>College Library Management</h1><p>Signed in as ${esc(ctx.librarian.full_name)} (${esc(ctx.librarian.email)})</p></div></section>
-    <section class="section"><div class="container">
-      <div class="kpi-grid-5">
-        <div class="kpi-card"><div class="kpi-label">Registered Books</div><div class="kpi-num">${st.total_books}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Available Copies</div><div class="kpi-num">${st.available_copies}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Borrowed Copies</div><div class="kpi-num">${st.borrowed_copies}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Pending Requests</div><div class="kpi-num">${st.pending_requests}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Overdue Books</div><div class="kpi-num" style="color:${st.overdue_books > 0 ? 'var(--status-err)' : 'var(--navy)'};">${st.overdue_books}</div></div>
+  const bodyHtml = `<section class="page-banner"><div class="container"><div class="banner-row">
+      <div><span class="eyebrow">Student Dashboard</span><h1>Welcome back, ${esc(req.bb.user.full_name)}!</h1><p>Track currently issued CSE textbooks, pending borrow requests, returned books, and peer exchange offers.</p></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;"><a href="/explore" class="btn btn-secondary">Browse CSE Books</a><a href="/exchange/list" class="btn btn-primary">List Textbook</a></div>
+    </div></div></section>
+    <section class="section" style="padding-top:28px;"><div class="container">
+      <nav class="tabs-bar" aria-label="Student dashboard sections">
+        <a href="/dashboard" class="tab-link${tab === 'overview' ? ' active' : ''}">Overview</a>
+        <a href="/my-books" class="tab-link${tab === 'library' ? ' active' : ''}">My Books</a>
+        <a href="/my-exchange" class="tab-link${tab === 'exchange' ? ' active' : ''}">My Exchange</a>
+        <a href="/profile" class="tab-link${tab === 'profile' ? ' active' : ''}">Profile</a>
+      </nav>${contentHtml}
+    </div></section>`;
+  res.send(renderLayout({ title: 'Student Dashboard — BookBridge CSE', activePath, user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf, flashes: popFlashes(req.bb.sess), bodyHtml }));
+}
+
+app.get(['/dashboard', '/student/dashboard'], (req, res, next) => renderDashboard(req, res, 'overview', '/dashboard').catch(next));
+app.get(['/my-books', '/my-library'], (req, res, next) => renderDashboard(req, res, 'library', '/my-books').catch(next));
+app.get('/my-exchange', (req, res, next) => renderDashboard(req, res, 'exchange', '/my-exchange').catch(next));
+app.get('/profile', (req, res, next) => renderDashboard(req, res, 'profile', '/profile').catch(next));
+
+app.post('/profile', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireLogin(req, res)) return;
+    const result = await runBridge('update_profile', { user_id: req.bb.user.user_id, full_name: req.body.full_name || '', phone: req.body.phone || '' });
+    flash(req.bb.sess, result.message || 'Could not update profile.', result.ok ? 'success' : 'error');
+    return res.redirect('/profile');
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------------------------
+// About & Contact
+// ---------------------------------------------------------------------------
+app.get('/about', async (req, res, next) => {
+  try {
+    const data = await runBridge('about');
+    const s = data.stats;
+    const bodyHtml = `
+      <section class="page-banner"><div class="container"><span class="eyebrow">About BookBridge CSE</span><h1>Built Exclusively for Computer Science &amp; Engineering Students</h1><p>BookBridge unites a curated CSE digital library catalogue with a peer-to-peer technical textbook exchange — helping students learn, borrow, and share resources efficiently.</p></div></section>
+      <section class="section"><div class="container"><div class="split-feature">
+        <div><span class="eyebrow">Vision &amp; Mission</span><h2 class="section-title">Every Core Textbook Within Reach</h2><p style="font-size:1.02rem;color:var(--ink-soft);">Engineering textbooks across programming, algorithms, operating systems, databases, networks, cybersecurity, and AI are expensive and essential every semester. BookBridge helps CSE students discover standard references quickly, request 14-day library loans, and swap used books with classmates instead of letting them sit idle.</p><p style="font-size:0.98rem;color:var(--ink-soft);margin-bottom:0;">Our mission is to pair a structured librarian-controlled inventory with a responsible peer textbook exchange powered by Python, Flask, and SQLite.</p></div>
+        <div class="split-media"><img src="/static/images/community_exchange_readers.jpg" alt="Students sharing technical textbooks"></div>
+      </div></div></section>
+      <section class="section section-cream"><div class="container">
+        <div class="section-head"><div><span class="eyebrow">Why It Matters</span><h2 class="section-title">Benefits for CSE Students</h2></div></div>
+        <div class="values-grid">
+          <div class="value-card"><h3>Focused Catalogue</h3><p>Zero clutter — every title belongs to one of 13 Computer Science and Engineering disciplines.</p></div>
+          <div class="value-card"><h3>Live Availability</h3><p>Real SQLite copy counts show whether a textbook is Available, Partially Available, Borrowed, or Unavailable.</p></div>
+          <div class="value-card"><h3>Lower Book Costs</h3><p>Exchanging completed semester textbooks with peers saves money and reduces wasted print copies.</p></div>
+          <div class="value-card"><h3>Organized Loans</h3><p>Librarian-verified issuing and return tracking keep 14-day due dates clear for everyone.</p></div>
+          <div class="value-card"><h3>Peer Community</h3><p>Dual confirmation on book swaps builds trust and keeps technical references circulating across batches.</p></div>
+        </div>
+      </div></section>
+      <section class="section" id="institutional"><div class="container"><div class="institutional-box">
+        <span class="eyebrow">Transparency &amp; Roadmap</span><h2 class="section-title">Future Integration With Physical College Libraries</h2>
+        <p style="font-size:1.02rem;color:var(--ink-soft);max-width:780px;">BookBridge is <strong>not officially connected</strong> to any existing college or university library database. Today it operates independently with a curated CSE textbook catalogue and student-submitted exchange records.</p>
+        <p style="font-size:0.96rem;color:var(--ink-soft);max-width:780px;margin-bottom:24px;">Its relational SQLite schema (Users, Books, Borrowings, Exchange Listings, and Exchange Requests) and role-separated librarian console are designed so a physical college library can integrate its official inventory, student IDs, and circulation desk in the future with institutional approval.</p>
+        <div class="stats-grid" style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;">
+          <div class="stat-cell"><span class="stat-num">${esc(s.total_books)}</span><span class="stat-label">CSE Textbooks</span></div>
+          <div class="stat-cell"><span class="stat-num">${esc(s.registered_students)}</span><span class="stat-label">Registered Students</span></div>
+          <div class="stat-cell"><span class="stat-num">${esc(s.successful_exchanges)}</span><span class="stat-label">Completed Exchanges</span></div>
+          <div class="stat-cell"><span class="stat-num">${esc(s.categories)}</span><span class="stat-label">CSE Categories</span></div>
+        </div>
+      </div></div></section>`;
+    res.send(renderLayout({ title: 'About Us — BookBridge CSE', activePath: '/about', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+function renderContactForm(csrf, user, form = {}) {
+  return `<section class="page-banner"><div class="container"><span class="eyebrow">Get in Touch</span><h1>Contact BookBridge</h1><p>Questions about borrowing, suggestions for new CSE textbooks, or future library integration? Send us a note.</p></div></section>
+  <section class="section" style="padding-top:42px;"><div class="container"><div class="contact-grid">
+    <div class="panel"><div class="panel-head"><h2>Send a Message</h2></div>
+      <form method="post" action="/contact" class="form-stack"><input type="hidden" name="csrf_token" value="${esc(csrf)}">
+        <div class="form-row-2">
+          <div class="field"><label for="cName">Your Name *</label><input id="cName" type="text" name="name" class="input" required minlength="2" maxlength="120" value="${esc(form.name ?? user?.full_name ?? '')}"></div>
+          <div class="field"><label for="cEmail">Email Address *</label><input id="cEmail" type="email" name="email" class="input" required maxlength="160" value="${esc(form.email ?? user?.email ?? '')}"></div>
+        </div>
+        <div class="field"><label for="cSubject">Subject *</label><input id="cSubject" type="text" name="subject" class="input" required maxlength="160" value="${esc(form.subject || '')}" placeholder="Textbook suggestion, exchange help, or feedback"></div>
+        <div class="field"><label for="cMessage">Message *</label><textarea id="cMessage" name="message" class="textarea" required minlength="5" maxlength="2000" placeholder="Tell us how we can help...">${esc(form.message || '')}</textarea></div>
+        <div><button type="submit" class="btn btn-primary btn-lg">Send Message</button></div>
+      </form>
+    </div>
+    <div class="panel" style="background:var(--cream);"><span class="eyebrow">Community Desk</span><h2 style="font-size:1.5rem;">How We Can Help</h2>
+      <div class="contact-info-list">
+        <div class="contact-info-item"><h4>CSE Textbook Suggestions</h4><p>Recommend missing editions across algorithms, systems, cybersecurity, cloud, or AI.</p></div>
+        <div class="contact-info-item"><h4>Exchange Support</h4><p>Report inaccurate peer listings or ask questions about the swap confirmation process.</p></div>
+        <div class="contact-info-item"><h4>Institutional Inquiries</h4><p>Faculty and library coordinators interested in future integration are welcome to reach out anytime.</p></div>
       </div>
-      <nav class="admin-tabs">
-        <a href="/librarian?tab=requests" class="admin-tab ${tab === 'requests' ? 'active' : ''}">Borrow Requests (${d.requests.length})</a>
-        <a href="/librarian?tab=books" class="admin-tab ${tab === 'books' ? 'active' : ''}">Inventory &amp; Books (${d.books.length})</a>
-        <a href="/librarian?tab=history" class="admin-tab ${tab === 'history' ? 'active' : ''}">Transaction History</a>
-        <a href="/librarian?tab=students" class="admin-tab ${tab === 'students' ? 'active' : ''}">Students (${d.students.length})</a>
-        <a href="/librarian?tab=settings" class="admin-tab ${tab === 'settings' ? 'active' : ''}">Collection Info</a>
-      </nav>
-      ${bodyTab}
-    </div></section>`));
+    </div>
+  </div></div></section>`;
+}
+
+app.get('/contact', (req, res) => {
+  res.send(renderLayout({ title: 'Contact Us — BookBridge CSE', activePath: '/contact', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderContactForm(req.bb.sess.csrf_token, req.bb.user) }));
 });
 
-app.post(['/librarian/books/add', '/admin/books/add'], async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_add_book', librarian_id: ctx.librarian.librarian_id, ...req.body }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=books'); });
-app.post(['/librarian/books/:id/edit', '/admin/books/:id/edit'], async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_edit_book', librarian_id: ctx.librarian.librarian_id, book_id: Number(req.params.id), ...req.body }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=books'); });
-app.post(['/librarian/books/:id/inventory', '/admin/books/:id/availability'], async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_inventory', librarian_id: ctx.librarian.librarian_id, book_id: Number(req.params.id), total_copies: req.body.total_copies, shelf_location: req.body.shelf_location }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=books'); });
-app.post(['/librarian/books/:id/delete', '/admin/books/:id/delete'], async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_delete_book', book_id: Number(req.params.id) }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=books'); });
-app.post(['/librarian/requests/:id/status', '/admin/requests/:id/status'], async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_request_status', librarian_id: ctx.librarian.librarian_id, request_id: Number(req.params.id), op: req.body.action, borrow_date: req.body.borrow_date, due_date: req.body.due_date, return_date: req.body.return_date, librarian_notes: req.body.librarian_notes }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=requests'); });
-app.post('/librarian/settings', async (req, res) => { const ctx = await loadCtx(req, res); if (!ctx.librarian) return res.status(403).send('Forbidden'); const o = await dbCall({ action: 'librarian_settings', ...req.body }); addFlash(ctx.sess, o.message || o.error, o.ok ? 'success' : 'error'); res.redirect('/librarian?tab=settings'); });
-
-app.use(async (req, res) => {
-  const ctx = await loadCtx(req, res);
-  res.status(404).send(page(ctx, '404 Not Found', '<section class="section"><div class="container" style="text-align:center;"><h1>Page Not Found</h1><a href="/" class="btn btn-primary" style="margin-top:1rem;">Go Home</a></div></section>'));
+app.post('/contact', async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res)) return;
+    const result = await runBridge('contact', req.body || {});
+    if (result.ok) { flash(req.bb.sess, result.message, 'success'); return res.redirect('/contact'); }
+    flash(req.bb.sess, result.message || 'Please complete all fields.', 'error');
+    return res.status(400).send(renderLayout({ title: 'Contact Us — BookBridge CSE', activePath: '/contact', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderContactForm(req.bb.sess.csrf_token, req.bb.user, req.body || {}) }));
+  } catch (err) { next(err); }
 });
 
-app.listen(PORT, HOST, () => console.log(`BookBridge CSE College Library preview running at http://${HOST}:${PORT}`));
+// ---------------------------------------------------------------------------
+// Librarian Setup & 11-Item Sidebar Dashboard
+// ---------------------------------------------------------------------------
+function renderAdminSetupForm(csrf, form = {}) {
+  return `<div class="auth-wrap" style="max-width:560px;"><div class="auth-card">
+    <span class="eyebrow">First-Time Setup</span><h1>Create Librarian Account</h1>
+    <p class="auth-sub">Set up the primary BookBridge CSE librarian account. This page locks automatically as soon as an administrator exists.</p>
+    <form method="post" class="form-stack"><input type="hidden" name="csrf_token" value="${esc(csrf)}">
+      <div class="field"><label for="adminName">Full Name *</label><input id="adminName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="${esc(form.full_name || '')}"></div>
+      <div class="form-row-2">
+        <div class="field"><label for="adminEmail">Email Address *</label><input id="adminEmail" type="email" name="email" class="input" required maxlength="160" value="${esc(form.email || '')}"></div>
+        <div class="field"><label for="adminUser">Username (optional)</label><input id="adminUser" type="text" name="username" class="input" maxlength="40" value="${esc(form.username || '')}" placeholder="e.g., librarian"></div>
+      </div>
+      <div class="field"><label for="adminPhone">Phone Number (optional)</label><input id="adminPhone" type="tel" name="phone" class="input" maxlength="20" value="${esc(form.phone || '')}"></div>
+      <div class="form-row-2">
+        <div class="field"><label for="adminPw">Password *</label><input id="adminPw" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="8+ characters"></div>
+        <div class="field"><label for="adminPw2">Confirm Password *</label><input id="adminPw2" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password"></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Complete Librarian Setup</button>
+    </form>
+  </div></div>`;
+}
+
+app.get(['/admin/setup', '/librarian/setup'], (req, res) => {
+  if (req.bb.hasAdmin) {
+    flash(req.bb.sess, 'A librarian account is already configured. Please sign in.', 'warning');
+    return res.redirect('/librarian/login');
+  }
+  res.send(renderLayout({ title: 'Librarian Setup — BookBridge CSE', activePath: '/admin/setup', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderAdminSetupForm(req.bb.sess.csrf_token) }));
+});
+
+app.post(['/admin/setup', '/librarian/setup'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res)) return;
+    const result = await runBridge('admin_setup', req.body || {});
+    if (result.ok) {
+      const nextSess = rotateSession(res, req, result.user.user_id);
+      flash(nextSess, result.message, 'success');
+      return res.redirect('/librarian');
+    }
+    if (result.locked) { flash(req.bb.sess, result.message, 'warning'); return res.redirect('/librarian/login'); }
+    flash(req.bb.sess, result.message || 'Setup failed.', 'error');
+    return res.status(400).send(renderLayout({ title: 'Librarian Setup — BookBridge CSE', activePath: '/admin/setup', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf: req.bb.sess.csrf_token, flashes: popFlashes(req.bb.sess), bodyHtml: renderAdminSetupForm(req.bb.sess.csrf_token, req.body || {}) }));
+  } catch (err) { next(err); }
+});
+
+app.get(['/librarian', '/admin'], async (req, res, next) => {
+  try {
+    if (!requireAdmin(req, res)) return;
+    const valid = new Set(['overview', 'books', 'add-book', 'availability', 'borrow-requests', 'issued', 'returns', 'exchanges', 'students', 'reports']);
+    const section = valid.has(String(req.query.section || 'overview')) ? String(req.query.section || 'overview') : 'overview';
+    const q = String(req.query.q || '').trim();
+    const data = await runBridge('admin_data', { section, q, edit_book: req.query.edit_book || '' });
+    const csrf = req.bb.sess.csrf_token;
+    const s = data.stats;
+    const sl = (k) => `sidebar-link${section === k ? ' active' : ''}`;
+    let mainHtml = '';
+
+    if (section === 'overview') {
+      mainHtml = `
+        <div class="admin-header"><div><span class="eyebrow">Live Library Telemetry</span><h1>Dashboard Overview</h1></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;"><a href="/librarian?section=add-book" class="btn btn-primary btn-sm">Add New Book</a><a href="/librarian?section=borrow-requests" class="btn btn-secondary btn-sm">Review Borrow Requests</a></div></div>
+        <div class="kpi-grid">
+          <div class="kpi-card"><span class="kpi-label">Total Books</span><span class="kpi-value">${esc(s.total_books)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Available Books</span><span class="kpi-value">${esc(s.available_books)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Borrowed Copies</span><span class="kpi-value">${esc(s.borrowed_books)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Reserved Copies</span><span class="kpi-value">${esc(s.reserved_books)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Pending Borrow Requests</span><span class="kpi-value">${esc(s.pending_borrow_requests)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Registered Students</span><span class="kpi-value">${esc(s.registered_students)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Active Exchange Listings</span><span class="kpi-value">${esc(s.active_exchange_listings)}</span></div>
+          <div class="kpi-card"><span class="kpi-label">Pending Exchange Requests</span><span class="kpi-value">${esc(s.pending_exchange_requests)}</span></div>
+        </div>
+        <div class="charts-grid-2">
+          <div class="panel"><div class="panel-head"><h2>Books by Availability Status</h2></div>${renderBarChart(data.status_breakdown)}</div>
+          <div class="panel"><div class="panel-head"><h2>Borrowing Workflow Breakdown</h2></div>${renderBarChart(data.borrow_status_breakdown)}</div>
+        </div>
+        <div class="panel"><div class="panel-head"><h2>CSE Category Distribution</h2><span style="font-size:0.84rem;color:var(--ink-faint);" class="tabular">${esc(s.available_copies)}/${esc(s.total_copies)} physical copies available</span></div>${renderBarChart(data.category_counts, true)}</div>`;
+    } else if (section === 'books') {
+      const eb = data.edit_book;
+      const editFormHtml = eb
+        ? `<div class="panel"><div class="panel-head"><h2>Edit Textbook #${esc(eb.book_id)}: ${esc(eb.title)}</h2><a href="/librarian?section=books" class="btn btn-secondary btn-sm">Cancel Edit</a></div>
+          <form method="post" enctype="multipart/form-data" class="form-stack" action="/librarian/books/${esc(eb.book_id)}/edit"><input type="hidden" name="csrf_token" value="${esc(csrf)}">
+            <div class="form-row-2"><div class="field"><label>Book Title *</label><input type="text" name="title" class="input" required maxlength="180" value="${esc(eb.title)}"></div><div class="field"><label>Author *</label><input type="text" name="author" class="input" required maxlength="140" value="${esc(eb.author)}"></div></div>
+            <div class="form-row-2"><div class="field"><label>Category *</label><select name="category" class="select" required>${data.categories.map((c) => `<option value="${esc(c)}"${eb.category === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></div><div class="field"><label>Total Copies *</label><input type="number" name="total_copies" class="input" required min="0" max="500" value="${esc(eb.total_copies)}"></div></div>
+            <div class="form-row-2"><div class="field"><label>Publisher (optional)</label><input type="text" name="publisher" class="input" maxlength="120" value="${esc(eb.publisher || '')}"></div><div class="field"><label>Publication Year (optional)</label><input type="number" name="publication_year" class="input" min="1800" max="2035" value="${esc(eb.publication_year || '')}"></div></div>
+            <div class="form-row-2"><div class="field"><label>ISBN (optional)</label><input type="text" name="isbn" class="input" maxlength="32" value="${esc(eb.isbn || '')}"></div><div class="field"><label>Replace Cover Image (optional)</label><input type="file" name="cover_image" class="input" accept=".png,.jpg,.jpeg,.webp" data-preview-target="editCoverPreview"><img id="editCoverPreview" class="upload-preview" alt="Cover preview" hidden></div></div>
+            <div class="field"><label>Description *</label><textarea name="description" class="textarea" required maxlength="1500">${esc(eb.description)}</textarea></div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;font-weight:500;"><input type="checkbox" name="is_featured" value="1"${eb.is_featured ? ' checked' : ''}> Feature this textbook on the homepage</label>
+            <div><button type="submit" class="btn btn-primary">Save Changes</button></div></form></div>`
+        : '';
+      const rows = data.books
+        .map((bk) => `<tr><td class="tabular">#${esc(bk.book_id)}</td><td><strong>${esc(bk.title)}</strong><br><small style="color:var(--ink-faint);">${esc(bk.author)}</small></td><td>${esc(bk.category)}</td><td class="tabular">${esc(bk.available_copies)}/${esc(bk.total_copies)}</td><td><span class="status-text status-${esc(statusSlug(bk.availability_status))}">${esc(bk.availability_status)}</span></td><td>${bk.is_featured ? 'Yes' : 'No'}</td><td><div class="table-actions"><a href="/librarian?section=books&edit_book=${esc(bk.book_id)}" class="btn btn-secondary btn-sm">Edit</a><form method="post" action="/librarian/books/${esc(bk.book_id)}/delete" class="inline-form" data-confirm="Delete '${esc(bk.title)}' from the CSE catalogue? This cannot be undone." data-confirm-title="Delete Textbook"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-danger btn-sm">Delete</button></form></div></td></tr>`)
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Catalogue Control</span><h1>Manage Books</h1></div><a href="/librarian?section=add-book" class="btn btn-primary btn-sm">Add New Book</a></div>${editFormHtml}<div class="panel"><div class="panel-head"><h2>All CSE Textbooks (${data.books.length})</h2></div><div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Book</th><th>Category</th><th>Copies</th><th>Status</th><th>Featured</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    } else if (section === 'add-book') {
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Catalogue Expansion</span><h1>Add New CSE Textbook</h1></div></div>
+        <div class="panel" style="max-width:820px;"><form method="post" enctype="multipart/form-data" class="form-stack" action="/librarian/books/add"><input type="hidden" name="csrf_token" value="${esc(csrf)}">
+          <div class="form-row-2"><div class="field"><label>Book Title *</label><input type="text" name="title" class="input" required maxlength="180" placeholder="e.g., Operating System Concepts"></div><div class="field"><label>Author *</label><input type="text" name="author" class="input" required maxlength="140" placeholder="e.g., Abraham Silberschatz"></div></div>
+          <div class="form-row-2"><div class="field"><label>CSE Category *</label><select name="category" class="select" required>${data.categories.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div><div class="field"><label>Total Physical Copies *</label><input type="number" name="total_copies" class="input" required min="0" max="500" value="3"></div></div>
+          <div class="form-row-2"><div class="field"><label>Publisher (optional)</label><input type="text" name="publisher" class="input" maxlength="120" placeholder="Leave blank if unknown"></div><div class="field"><label>Publication Year (optional)</label><input type="number" name="publication_year" class="input" min="1800" max="2035" placeholder="e.g., 2022"></div></div>
+          <div class="form-row-2"><div class="field"><label>ISBN (optional)</label><input type="text" name="isbn" class="input" maxlength="32" placeholder="Leave blank if unknown"></div><div class="field"><label>Book Cover Image (optional, PNG/JPG/WEBP)</label><input type="file" name="cover_image" class="input" accept=".png,.jpg,.jpeg,.webp" data-preview-target="newCoverPreview"><img id="newCoverPreview" class="upload-preview" alt="Cover preview" hidden></div></div>
+          <div class="field"><label>Description *</label><textarea name="description" class="textarea" required maxlength="1500" placeholder="Concise overview of topics covered for CSE students"></textarea></div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;font-weight:500;"><input type="checkbox" name="is_featured" value="1"> Feature this textbook on the homepage</label>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;"><button type="submit" class="btn btn-primary btn-lg">Add Textbook to Catalogue</button><a href="/librarian?section=books" class="btn btn-secondary btn-lg">View All Books</a></div></form></div>`;
+    } else if (section === 'availability') {
+      const rows = data.books
+        .map((bk) => {
+          const committed = Number(bk.borrowed_copies) + Number(bk.reserved_copies);
+          return `<tr><td class="tabular">#${esc(bk.book_id)}</td><td><strong>${esc(bk.title)}</strong><br><small style="color:var(--ink-faint);">${esc(bk.category)}</small></td><td>${esc(bk.author)}</td><td class="tabular">${esc(bk.total_copies)}</td><td class="tabular">${esc(bk.available_copies)}</td><td class="tabular">${committed}</td><td><span class="status-text status-${esc(statusSlug(bk.availability_status))}">${esc(bk.availability_status)}</span></td><td><form method="post" action="/librarian/books/${esc(bk.book_id)}/quantity" class="qty-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="number" name="total_copies" value="${esc(bk.total_copies)}" min="${committed}" max="500" class="input input-qty" aria-label="Total copies for ${esc(bk.title)}"><button type="submit" class="btn btn-primary btn-sm">Update</button></form></td></tr>`;
+        })
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Inventory Control</span><h1>Book Availability Management</h1><p style="color:var(--ink-soft);margin:4px 0 0;font-size:0.94rem;">Update total physical quantities. Available copies and status recalculate automatically and cannot go negative or exceed total copies.</p></div></div>
+        <div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Book ID</th><th>Book Title</th><th>Author</th><th>Total</th><th>Available</th><th>Borrowed</th><th>Status</th><th>Update Total Copies</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    } else if (section === 'borrow-requests') {
+      const rows = data.borrowings
+        .map((br) => {
+          let acts = '<span style="font-size:0.8rem;color:var(--ink-faint);">Closed</span>';
+          if (br.status === 'Pending') {
+            acts = `<form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="approve"><button type="submit" class="btn btn-secondary btn-sm">Approve</button></form>
+                    <form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="issue"><button type="submit" class="btn btn-primary btn-sm">Issue (14d)</button></form>
+                    <form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="reject"><button type="submit" class="btn btn-danger btn-sm">Reject</button></form>`;
+          } else if (br.status === 'Approved') {
+            acts = `<form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="issue"><button type="submit" class="btn btn-primary btn-sm">Issue (14d)</button></form>
+                    <form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="reject"><button type="submit" class="btn btn-secondary btn-sm">Reject</button></form>`;
+          } else if (br.status === 'Issued' || br.status === 'Borrowed') {
+            acts = `<form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="borrow-requests"><input type="hidden" name="action" value="return"><button type="submit" class="btn btn-gold btn-sm">Mark Returned</button></form>`;
+          }
+          return `<tr><td class="tabular">#${esc(br.borrowing_id)}</td><td><strong>${esc(br.student_name)}</strong><br><small style="color:var(--ink-faint);">${esc(br.student_email)}</small></td><td><strong>${esc(br.title)}</strong><br><small style="color:var(--ink-faint);">${esc(br.author)}</small></td><td class="tabular">${esc(br.available_copies)}/${esc(br.total_copies)}</td><td class="tabular">${esc(br.request_date)}</td><td class="tabular">${esc(br.due_date || '—')}</td><td><span class="status-text status-${esc(statusSlug(br.status))}">${esc(br.status)}</span></td><td><div class="table-actions">${acts}</div></td></tr>`;
+        })
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Circulation Queue</span><h1>Borrow Requests</h1></div></div><div class="panel">${rows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Student</th><th>Textbook</th><th>Copies</th><th>Requested</th><th>Due Date</th><th>Status</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">No borrowing requests submitted yet.</p>'}</div>`;
+    } else if (section === 'issued' || section === 'returns') {
+      const isRet = section === 'returns';
+      const rows = data.issued_books
+        .map((br) => `<tr><td class="tabular">#${esc(br.borrowing_id)}</td><td><strong>${esc(br.student_name)}</strong><br><small style="color:var(--ink-faint);">${esc(br.student_email)}</small></td><td><strong>${esc(br.title)}</strong><br><small style="color:var(--ink-faint);">${esc(isRet ? br.category : br.author)}</small></td><td class="tabular">${esc(br.borrow_date || br.request_date)}</td><td class="tabular">${esc(br.due_date || '—')}</td>${isRet ? '' : `<td><span class="status-text status-issued">${esc(br.status)}</span></td>`}<td><form method="post" action="/librarian/borrowings/${esc(br.borrowing_id)}/status" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="return_section" value="${section}"><input type="hidden" name="action" value="return"><button type="submit" class="btn ${isRet ? 'btn-primary' : 'btn-gold'} btn-sm">${isRet ? 'Mark as Returned' : 'Mark Returned'}</button></form></td></tr>`)
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">${isRet ? 'Physical Return Desk' : 'Active Loans'}</span><h1>${isRet ? 'Return Management' : `Issued Books (${data.issued_books.length})`}</h1>${isRet ? '<p style="color:var(--ink-soft);margin:4px 0 0;font-size:0.94rem;">Search issued books by student name or book title. Marking a book returned updates copy availability and the student\'s My Books view immediately.</p>' : ''}</div></div>
+        <div class="panel"><form method="get" action="/librarian" class="inline-search-bar"><input type="hidden" name="section" value="${section}"><input type="search" name="q" value="${esc(q)}" class="input" placeholder="Search by student name or book title..."><button type="submit" class="btn btn-primary btn-sm">Search</button>${q ? `<a href="/librarian?section=${section}" class="btn btn-secondary btn-sm">Clear</a>` : ''}</form>
+        ${rows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Student</th><th>Textbook</th><th>Issue Date</th><th>Due Date</th>${isRet ? '' : '<th>Status</th>'}<th>${isRet ? 'Confirm Return' : 'Action'}</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p style="color:var(--ink-soft);margin:0;">${isRet ? 'All checked-out textbooks have been returned (or none match your search).' : 'No currently issued books match your search.'}</p>`}</div>`;
+    } else if (section === 'exchanges') {
+      const reqRows = data.exchange_requests
+        .map((er) => `<tr><td class="tabular">#${esc(er.request_id)}</td><td><strong>${esc(er.listing_title)}</strong></td><td>${esc(er.owner_name)}</td><td>${esc(er.requester_name)}</td><td>${esc(er.offered_title || 'Not specified')}</td><td class="tabular">${esc(er.request_date)}</td><td><span class="status-text status-${esc(statusSlug(er.status))}">${esc(er.status)}</span></td></tr>`)
+        .join('');
+      const listRows = data.exchange_listings
+        .map((l) => `<tr><td><strong>${esc(l.title)}</strong><br><small style="color:var(--ink-faint);">${esc(l.author)} &middot; ${esc(l.category)}</small></td><td>${esc(l.owner_name)}<br><small style="color:var(--ink-faint);">${esc(l.owner_email)}</small></td><td>${esc(l.condition)}</td><td><span class="status-text status-${esc(statusSlug(l.status))}">${esc(l.status)}</span></td><td>${l.is_reported ? `<strong class="status-text status-rejected">Flagged</strong><br><small>${esc(l.report_reason)}</small>` : '<span style="color:var(--ink-faint);">Clean</span>'}</td><td><div class="table-actions">${l.is_reported ? `<form method="post" action="/librarian/listings/${esc(l.listing_id)}/manage" class="inline-form"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="action" value="dismiss"><button type="submit" class="btn btn-secondary btn-sm">Dismiss</button></form>` : ''}${l.status !== 'Removed' ? `<form method="post" action="/librarian/listings/${esc(l.listing_id)}/manage" class="inline-form" data-confirm="Remove '${esc(l.title)}' from the student exchange?" data-confirm-title="Remove Listing"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><input type="hidden" name="action" value="remove"><button type="submit" class="btn btn-danger btn-sm">Remove</button></form>` : ''}</div></td></tr>`)
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Peer-to-Peer Oversight</span><h1>Book Exchange Requests &amp; Listings</h1></div></div>
+        <div class="panel"><div class="panel-head"><h2>Student Exchange Requests (${data.exchange_requests.length})</h2></div>${reqRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Listed Book</th><th>Owner</th><th>Requester</th><th>Offered Book</th><th>Date</th><th>Status</th></tr></thead><tbody>${reqRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">No peer exchange requests yet.</p>'}</div>
+        <div class="panel"><div class="panel-head"><h2>Listed CSE Textbooks (${data.exchange_listings.length})</h2></div><div class="table-scroll"><table class="data-table"><thead><tr><th>Book</th><th>Owner</th><th>Condition</th><th>Status</th><th>Report Flag</th><th>Moderation</th></tr></thead><tbody>${listRows}</tbody></table></div></div>`;
+    } else if (section === 'students') {
+      const rows = data.students
+        .map((u) => `<tr><td class="tabular">#${esc(u.user_id)}</td><td><strong>${esc(u.full_name)}</strong></td><td>${esc(u.email)}</td><td class="tabular">${esc(u.phone || '—')}</td><td class="tabular">${esc(u.active_loans)}</td><td class="tabular">${esc(u.borrow_count)}</td><td class="tabular">${esc(u.listing_count)}</td></tr>`)
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Directory</span><h1>Student Management (${data.students.length})</h1></div></div><div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Full Name</th><th>Email</th><th>Phone</th><th>Active Loans</th><th>Total Borrowings</th><th>Exchange Listings</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    } else {
+      const msgRows = data.messages
+        .map((m) => `<tr><td><strong>${esc(m.name)}</strong><br><small style="color:var(--ink-faint);">${esc(m.email)}</small></td><td>${esc(m.subject)}</td><td style="max-width:420px;">${esc(m.message)}</td><td class="tabular">${esc(m.created_at)}</td></tr>`)
+        .join('');
+      mainHtml = `<div class="admin-header"><div><span class="eyebrow">Library Analytics</span><h1>Reports &amp; Contact Messages</h1></div></div>
+        <div class="charts-grid-2">
+          <div class="panel"><div class="panel-head"><h2>Inventory Summary</h2></div><table class="data-table"><tbody>
+            <tr><td>Total CSE Titles</td><td class="tabular"><strong>${esc(s.total_books)}</strong></td></tr>
+            <tr><td>Total Physical Copies</td><td class="tabular"><strong>${esc(s.total_copies)}</strong></td></tr>
+            <tr><td>Copies Available on Shelf</td><td class="tabular"><strong>${esc(s.available_copies)}</strong></td></tr>
+            <tr><td>Copies Currently Issued</td><td class="tabular"><strong>${esc(s.borrowed_books)}</strong></td></tr>
+            <tr><td>Copies Reserved (Approved)</td><td class="tabular"><strong>${esc(s.reserved_books)}</strong></td></tr>
+            <tr><td>Registered Students</td><td class="tabular"><strong>${esc(s.registered_students)}</strong></td></tr>
+            <tr><td>Active Exchange Listings</td><td class="tabular"><strong>${esc(s.active_exchange_listings)}</strong></td></tr>
+          </tbody></table></div>
+          <div class="panel"><div class="panel-head"><h2>Borrow Status Breakdown</h2></div>${renderBarChart(data.borrow_status_breakdown)}</div>
+        </div>
+        <div class="panel"><div class="panel-head"><h2>Contact Messages (${data.messages.length})</h2></div>${msgRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>From</th><th>Subject</th><th>Message</th><th>Received</th></tr></thead><tbody>${msgRows}</tbody></table></div>` : '<p style="color:var(--ink-soft);margin:0;">No contact messages have been submitted yet.</p>'}</div>`;
+    }
+
+    const bodyHtml = `<div class="admin-shell">
+      <aside class="admin-sidebar" aria-label="Librarian navigation">
+        <div class="sidebar-brand"><span class="eyebrow" style="color:var(--gold-bright);margin-bottom:4px;">Librarian Console</span><div class="sidebar-user">${esc(req.bb.user.full_name)}</div><div class="sidebar-role">CSE Library Administrator</div></div>
+        <nav class="sidebar-nav">
+          <a href="/librarian?section=overview" class="${sl('overview')}">Dashboard Overview</a>
+          <a href="/librarian?section=books" class="${sl('books')}">Manage Books</a>
+          <a href="/librarian?section=add-book" class="${sl('add-book')}">Add New Book</a>
+          <a href="/librarian?section=availability" class="${sl('availability')}">Book Availability</a>
+          <a href="/librarian?section=borrow-requests" class="${sl('borrow-requests')}"><span>Borrow Requests</span>${s.pending_borrow_requests ? `<span class="sidebar-count">${esc(s.pending_borrow_requests)}</span>` : ''}</a>
+          <a href="/librarian?section=issued" class="${sl('issued')}">Issued Books</a>
+          <a href="/librarian?section=returns" class="${sl('returns')}">Return Management</a>
+          <a href="/librarian?section=exchanges" class="${sl('exchanges')}">Book Exchange Requests</a>
+          <a href="/librarian?section=students" class="${sl('students')}">Student Management</a>
+          <a href="/librarian?section=reports" class="${sl('reports')}">Reports</a>
+        </nav>
+        <div class="sidebar-footer">
+          <a href="/explore" class="sidebar-link" style="font-size:0.84rem;">View Public Catalogue</a>
+          <form method="post" action="/logout"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="sidebar-logout">Logout</button></form>
+        </div>
+      </aside>
+      <div class="admin-main">${mainHtml}</div>
+    </div>`;
+
+    res.send(renderLayout({ title: 'Librarian Dashboard — BookBridge CSE', activePath: '/librarian', user: req.bb.user, hasAdmin: req.bb.hasAdmin, csrf, flashes: popFlashes(req.bb.sess), bodyHtml }));
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/books/add', '/admin/books/add'], handleUpload('cover_image'), async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    if (req.uploadError) { flash(req.bb.sess, req.uploadError, 'error'); return res.redirect('/librarian?section=add-book'); }
+    const result = await runBridge('admin_add_book', { ...req.body, cover_name: req.file?.originalname || '', cover_b64: req.file ? req.file.buffer.toString('base64') : '' });
+    flash(req.bb.sess, result.message || 'Could not add book.', result.ok ? 'success' : 'error');
+    return res.redirect(result.ok ? '/librarian?section=books' : '/librarian?section=add-book');
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/books/:bookId/edit', '/admin/books/:bookId/edit'], handleUpload('cover_image'), async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    if (req.uploadError) { flash(req.bb.sess, req.uploadError, 'error'); return res.redirect(`/librarian?section=books&edit_book=${encodeURIComponent(req.params.bookId)}`); }
+    const result = await runBridge('admin_edit_book', { ...req.body, book_id: Number(req.params.bookId), cover_name: req.file?.originalname || '', cover_b64: req.file ? req.file.buffer.toString('base64') : '' });
+    flash(req.bb.sess, result.message || 'Could not update book.', result.ok ? 'success' : 'error');
+    return res.redirect('/librarian?section=books');
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/books/:bookId/quantity', '/admin/books/:bookId/quantity'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    const result = await runBridge('admin_update_quantity', { book_id: Number(req.params.bookId), total_copies: req.body.total_copies });
+    flash(req.bb.sess, result.message || 'Could not update quantity.', result.ok ? 'success' : 'error');
+    return res.redirect('/librarian?section=availability');
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/books/:bookId/delete', '/admin/books/:bookId/delete'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    const result = await runBridge('admin_delete_book', { book_id: Number(req.params.bookId) });
+    flash(req.bb.sess, result.message || 'Could not delete book.', result.ok ? 'success' : 'error');
+    return res.redirect('/librarian?section=books');
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/borrowings/:borrowingId/status', '/admin/borrowings/:borrowingId/status'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    const retSec = String(req.body.return_section || 'borrow-requests');
+    const result = await runBridge('admin_borrowing_status', { borrowing_id: Number(req.params.borrowingId), action: req.body.action || '' });
+    flash(req.bb.sess, result.message || 'Could not update borrowing.', result.ok ? 'success' : 'error');
+    return res.redirect(`/librarian?section=${encodeURIComponent(retSec)}`);
+  } catch (err) { next(err); }
+});
+
+app.post(['/librarian/listings/:listingId/manage', '/admin/listings/:listingId/manage'], async (req, res, next) => {
+  try {
+    if (!checkCsrfOrAbort(req, res) || !requireAdmin(req, res)) return;
+    const result = await runBridge('admin_manage_listing', { listing_id: Number(req.params.listingId), action: req.body.action || '' });
+    flash(req.bb.sess, result.message || 'Could not moderate listing.', result.ok ? 'success' : 'error');
+    return res.redirect('/librarian?section=exchanges');
+  } catch (err) { next(err); }
+});
+
+app.use((req, res) => renderErrorPage(res, req.bb || { user: null, hasAdmin: true, sess: { csrf_token: '', flashes: [] } }, 404, 'Page Not Found', 'The requested textbook or page could not be found.'));
+app.use((err, req, res, _next) => {
+  console.error('Server error:', err);
+  renderErrorPage(res, req.bb || { user: null, hasAdmin: true, sess: { csrf_token: '', flashes: [] } }, 500, 'Server Error', 'Something went wrong. Please try again.');
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`BookBridge CSE preview running on http://localhost:${PORT}`);
+});

@@ -1,131 +1,146 @@
 {% extends "base.html" %}
-{% block title %}{{ book.title }} — BookBridge{% endblock %}
+{% block title %}{{ book.title }} — BookBridge CSE{% endblock %}
 
 {% block content %}
-  {% set img_url = cover_url_for(book.cover_image) %}
-  {% set pal = cover_palette(book.title) %}
+{% set cover_url = cover_url_for(book.cover_image) %}
+{% set pal = cover_palette(book.title) %}
+<section class="section" style="padding-top:34px;">
+  <div class="container">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="{{ url_for('index') }}">Home</a>
+      <span>/</span>
+      <a href="{{ url_for('explore') }}">Explore Books</a>
+      <span>/</span>
+      <a href="{{ url_for('explore', category=book.category) }}">{{ book.category }}</a>
+      <span>/</span>
+      <span>{{ book.title }}</span>
+    </nav>
 
-  <section class="section">
-    <div class="container">
-      <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="{{ url_for('index') }}">Home</a>
-        <span aria-hidden="true">/</span>
-        <a href="{{ url_for('explore') }}">Explore Books</a>
-        <span aria-hidden="true">/</span>
-        <a href="{{ url_for('explore', category=book.category) }}">{{ book.category }}</a>
-        <span aria-hidden="true">/</span>
-        <span>{{ book.title }}</span>
-      </nav>
-
-      <div class="detail-grid">
-        <div class="detail-cover">
-          {% if img_url %}
-            <img src="{{ img_url }}" alt="{{ book.title }} cover" referrerpolicy="no-referrer">
-          {% else %}
-            <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }}; padding: 1.9rem 1.6rem;">
-              <span class="cloth-spine"></span>
-              <span class="cloth-cat">{{ book.category }}</span>
-              <span class="cloth-title" style="font-size: 1.65rem;">{{ book.title }}</span>
-              <span class="cloth-author" style="font-size: 0.92rem;">{{ book.author }}</span>
-            </div>
-          {% endif %}
-        </div>
-
-        <div class="detail-info">
-          <div class="book-meta-line" style="margin-bottom: 0.65rem; font-size: 0.88rem;">
-            <span>{{ book.category }}</span>
-            <span aria-hidden="true">·</span>
-            <span class="status-text status-{{ book.availability_status|lower }}">{{ book.availability_status }}</span>
-            <span aria-hidden="true">·</span>
-            <span class="shelf-code">Shelf {{ book.shelf_location }}</span>
+    <div class="detail-grid">
+      <div class="detail-cover">
+        {% if cover_url %}
+          <img src="{{ cover_url }}" alt="{{ book.title }} cover">
+        {% else %}
+          <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
+            <span class="cloth-spine"></span>
+            <span class="cloth-cat">{{ book.category }}</span>
+            <span class="cloth-title">{{ book.title }}</span>
+            <span class="cloth-author">{{ book.author }}</span>
           </div>
-
-          <h1>{{ book.title }}</h1>
-          <p class="detail-author">by {{ book.author }}</p>
-          <p class="detail-description">{{ book.description }}</p>
-
-          <!-- Physical Copy Inventory -->
-          <div class="inventory-grid" aria-label="Physical inventory counts">
-            <div class="inventory-cell">
-              <span class="inv-label">Total Copies</span>
-              <span class="inv-num">{{ book.total_copies }}</span>
-            </div>
-            <div class="inventory-cell">
-              <span class="inv-label">Available</span>
-              <span class="inv-num" style="color: {{ 'var(--status-ok)' if book.available_copies > 0 else 'var(--status-err)' }};">{{ book.available_copies }}</span>
-            </div>
-            <div class="inventory-cell">
-              <span class="inv-label">Reserved</span>
-              <span class="inv-num">{{ book.reserved_copies }}</span>
-            </div>
-            <div class="inventory-cell">
-              <span class="inv-label">Borrowed</span>
-              <span class="inv-num">{{ book.borrowed_copies }}</span>
-            </div>
-          </div>
-
-          <dl class="meta-dl">
-            <div><dt>Book ID</dt><dd class="tabular">#{{ book.book_id }}</dd></div>
-            <div><dt>Shelf Location</dt><dd class="shelf-code">{{ book.shelf_location }}</dd></div>
-            <div><dt>Publisher</dt><dd>{{ book.publisher or 'Not listed' }}</dd></div>
-            <div><dt>Publication Year</dt><dd class="tabular">{{ book.publication_year or 'N/A' }}</dd></div>
-            <div><dt>ISBN</dt><dd class="tabular">{{ book.isbn or 'N/A' }}</dd></div>
-            <div><dt>Collection Desk</dt><dd>{{ library_info.counter_location }}</dd></div>
-          </dl>
-
-          <div class="notice-bar">
-            <strong>Physical Collection Only:</strong> Submitting a request does not deliver a digital copy or PDF. After librarian approval, visit <strong>{{ library_info.counter_location }}</strong> with your College ID card to collect this book from shelf <strong>{{ book.shelf_location }}</strong>.
-          </div>
-
-          <div class="detail-actions">
-            {% if active_student_request %}
-              <a href="{{ url_for('student_dashboard') }}" class="btn btn-secondary">Active Request #{{ active_student_request.request_id }} ({{ active_student_request.status }})</a>
-            {% elif book.available_copies > 0 %}
-              <a href="{{ url_for('borrow_book', book_id=book.book_id) }}" class="btn btn-primary">Request Physical Borrowing</a>
-            {% else %}
-              <button type="button" class="btn btn-ghost" disabled>No Copies Currently Available</button>
-            {% endif %}
-            <a href="{{ url_for('explore', category=book.category) }}" class="btn btn-secondary">More in {{ book.category }}</a>
-          </div>
-        </div>
+        {% endif %}
       </div>
 
-      {% if related_books %}
-        <div style="margin-top: 4rem;">
-          <div class="section-header-row" style="margin-bottom: 1.5rem;">
-            <h2 class="section-heading" style="font-size: 1.45rem;">More Books in {{ book.category }}</h2>
+      <div>
+        <span class="eyebrow">Book #{{ book.book_id }} &middot; {{ book.category }}</span>
+        <h1 class="detail-title">{{ book.title }}</h1>
+        <p class="detail-author">by {{ book.author }}</p>
+
+        <p style="font-size:1.02rem;line-height:1.7;color:var(--ink);">{{ book.description }}</p>
+
+        <div class="detail-specs">
+          <div>
+            <span class="spec-label">Availability</span>
+            <span class="spec-value status-text status-{{ book.availability_status|lower|replace(' ', '-') }}">{{ book.availability_status }}</span>
           </div>
-          <div class="book-grid">
-            {% for item in related_books %}
-              {% set rimg = cover_url_for(item.cover_image) %}
-              {% set rpal = cover_palette(item.title) %}
-              <article class="book-card">
-                <a href="{{ url_for('book_details', book_id=item.book_id) }}" class="book-cover-frame">
-                  {% if rimg %}
-                    <img src="{{ rimg }}" alt="{{ item.title }} cover" loading="lazy" referrerpolicy="no-referrer">
-                  {% else %}
-                    <div class="book-cover-cloth" style="background-color: {{ rpal.bg }}; color: {{ rpal.ink }};">
-                      <span class="cloth-spine"></span>
-                      <span class="cloth-cat">{{ item.category }}</span>
-                      <span class="cloth-title">{{ item.title }}</span>
-                      <span class="cloth-author">{{ item.author }}</span>
-                    </div>
-                  {% endif %}
-                </a>
-                <div class="book-card-body">
-                  <div class="book-meta-line">
-                    <span class="status-text status-{{ item.availability_status|lower }}">{{ item.available_copies }}/{{ item.total_copies }} available</span>
-                    <span>·</span>
-                    <span class="shelf-code">{{ item.shelf_location }}</span>
-                  </div>
-                  <h3 class="book-card-title"><a href="{{ url_for('book_details', book_id=item.book_id) }}">{{ item.title }}</a></h3>
-                  <p class="book-card-author">{{ item.author }}</p>
-                </div>
-              </article>
-            {% endfor %}
+          <div>
+            <span class="spec-label">Copies Available</span>
+            <span class="spec-value tabular">{{ book.available_copies }} of {{ book.total_copies }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Publisher</span>
+            <span class="spec-value">{{ book.publisher or '—' }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Publication Year</span>
+            <span class="spec-value tabular">{{ book.publication_year or '—' }}</span>
+          </div>
+          <div>
+            <span class="spec-label">ISBN</span>
+            <span class="spec-value tabular">{{ book.isbn or '—' }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Loan Period</span>
+            <span class="spec-value">14 days (librarian-issued)</span>
           </div>
         </div>
-      {% endif %}
+
+        <div class="action-panel">
+          {% if active_borrowing %}
+            <h3>Active Borrowing Record</h3>
+            <p style="margin-bottom:14px;">
+              You already have request <strong class="tabular">#{{ active_borrowing.borrowing_id }}</strong>
+              with status <strong class="status-text status-{{ active_borrowing.status|lower }}">{{ active_borrowing.status }}</strong>
+              {% if active_borrowing.due_date %} (due <span class="tabular">{{ active_borrowing.due_date }}</span>){% endif %}.
+            </p>
+            <a href="{{ url_for('my_library') }}" class="btn btn-primary btn-sm">Open My Books</a>
+          {% elif book.available_copies > 0 %}
+            {% if current_user %}
+              <h3>Request to Borrow</h3>
+              <p style="font-size:0.9rem;color:var(--ink-soft);margin-bottom:14px;">Your request goes to the librarian queue. Once approved and physically issued, it appears under My Books with a 14-day due date.</p>
+              <form method="post" action="{{ url_for('borrow_book', book_id=book.book_id) }}" class="form-stack">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="field">
+                  <label for="borrowNotes">Notes (optional)</label>
+                  <input id="borrowNotes" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, semester exam prep, or pickup note">
+                </div>
+                <div>
+                  <button type="submit" class="btn btn-primary">Request to Borrow</button>
+                </div>
+              </form>
+            {% else %}
+              <h3>Ready to Borrow?</h3>
+              <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in with your student account to request this CSE textbook.</p>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <a href="{{ url_for('student_login', next=url_for('book_details', book_id=book.book_id)) }}" class="btn btn-primary">Student Login</a>
+                <a href="{{ url_for('student_register', next=url_for('book_details', book_id=book.book_id)) }}" class="btn btn-secondary">Student Register</a>
+              </div>
+            {% endif %}
+          {% else %}
+            <h3>Currently Unavailable</h3>
+            <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">No physical copies are currently on the shelf. Check the student exchange for peer copies.</p>
+            <a href="{{ url_for('exchange', q=book.title) }}" class="btn btn-secondary btn-sm">Check CSE Exchange</a>
+          {% endif %}
+        </div>
+      </div>
     </div>
-  </section>
+
+    {% if related_books %}
+      <div style="margin-top:64px;">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">More in {{ book.category }}</span>
+            <h2 class="section-title">Related Textbooks</h2>
+          </div>
+        </div>
+        <div class="books-grid">
+          {% for rel in related_books %}
+            {% set rcover = cover_url_for(rel.cover_image) %}
+            {% set rpal = cover_palette(rel.title) %}
+            <article class="book-card">
+              <a href="{{ url_for('book_details', book_id=rel.book_id) }}" class="book-cover-frame">
+                {% if rcover %}
+                  <img src="{{ rcover }}" alt="{{ rel.title }} cover" loading="lazy">
+                {% else %}
+                  <div class="book-cover-cloth" style="background-color: {{ rpal.bg }}; color: {{ rpal.ink }};">
+                    <span class="cloth-spine"></span>
+                    <span class="cloth-cat">{{ rel.category }}</span>
+                    <span class="cloth-title">{{ rel.title }}</span>
+                    <span class="cloth-author">{{ rel.author }}</span>
+                  </div>
+                {% endif %}
+              </a>
+              <div class="book-card-body">
+                <h3 class="book-card-title"><a href="{{ url_for('book_details', book_id=rel.book_id) }}">{{ rel.title }}</a></h3>
+                <p class="book-card-author">{{ rel.author }}</p>
+                <div class="book-card-actions">
+                  <a href="{{ url_for('book_details', book_id=rel.book_id) }}" class="btn btn-secondary btn-sm">View Details</a>
+                </div>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      </div>
+    {% endif %}
+  </div>
+</section>
 {% endblock %}

@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Contact Us — BookBridge{% endblock %}
+
+{% block content %}
+<section class="page-banner">
+  <div class="container">
+    <span class="eyebrow">Get in Touch</span>
+    <h1>Contact BookBridge</h1>
+    <p>Questions about borrowing, suggestions for new titles, or interest in future library collaboration? Send us a note.</p>
+  </div>
+</section>
+
+<section class="section" style="padding-top:42px;">
+  <div class="container">
+    <div class="contact-grid">
+      <div class="panel">
+        <div class="panel-head"><h2>Send a Message</h2></div>
+        <form method="post" action="{{ url_for('contact') }}" class="form-stack">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="form-row-2">
+            <div class="field">
+              <label for="cName">Your Name *</label>
+              <input id="cName" type="text" name="name" class="input" required minlength="2" maxlength="120" value="{{ form.get('name', current_user.full_name if current_user else '') }}">
+            </div>
+            <div class="field">
+              <label for="cEmail">Email Address *</label>
+              <input id="cEmail" type="email" name="email" class="input" required maxlength="160" value="{{ form.get('email', current_user.email if current_user else '') }}">
+            </div>
+          </div>
+          <div class="field">
+            <label for="cSubject">Subject *</label>
+            <input id="cSubject" type="text" name="subject" class="input" required maxlength="160" value="{{ form.get('subject', '') }}" placeholder="Book suggestion, exchange question, or feedback">
+          </div>
+          <div class="field">
+            <label for="cMessage">Message *</label>
+            <textarea id="cMessage" name="message" class="textarea" required minlength="5" maxlength="2000" placeholder="Tell us how we can help...">{{ form.get('message', '') }}</textarea>
+          </div>
+          <div>
+            <button type="submit" class="btn btn-primary btn-lg">Send Message</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="panel" style="background:var(--cream);">
+        <span class="eyebrow">Community Desk</span>
+        <h2 style="font-size:1.5rem;">How We Can Help</h2>
+        <div class="contact-info-list">
+          <div class="contact-info-item">
+            <h4>Catalogue Suggestions</h4>
+            <p>Recommend books across fiction, science, biographies, business, and technology for future additions.</p>
+          </div>
+          <div class="contact-info-item">
+            <h4>Community Exchange Support</h4>
+            <p>Need help with a pending swap or want to flag an inaccurate listing? Include the listing title in your note.</p>
+          </div>
+          <div class="contact-info-item">
+            <h4>Institutional Inquiries</h4>
+            <p>Educators and library coordinators interested in future BookBridge integration are welcome to reach out anytime.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}

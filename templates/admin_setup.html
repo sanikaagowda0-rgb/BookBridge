@@ -1,47 +1,45 @@
 {% extends "base.html" %}
-{% block title %}Librarian Setup — BookBridge{% endblock %}
+{% block title %}Librarian Setup — BookBridge CSE{% endblock %}
 
 {% block content %}
-  <div class="form-wrap" style="max-width: 500px;">
-    <div class="form-panel">
-      <p class="section-kicker">One-Time Setup</p>
-      <h1 style="font-size: 1.65rem;">Create Librarian Account</h1>
-      <p class="form-lead">Configure the initial college librarian account. This page locks permanently once saved.</p>
+<div class="auth-wrap" style="max-width:560px;">
+  <div class="auth-card">
+    <span class="eyebrow">First-Time Setup</span>
+    <h1>Create Librarian Account</h1>
+    <p class="auth-sub">Set up the primary BookBridge CSE librarian account. This page locks automatically as soon as an administrator exists.</p>
 
-      <form method="post" action="{{ url_for('librarian_setup') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-
-        <div class="form-grid">
-          <div class="form-group">
-            <label for="full_name">Full Name</label>
-            <input type="text" id="full_name" name="full_name" value="{{ form.get('full_name', '') }}" placeholder="Head Librarian" required>
-          </div>
-          <div class="form-group">
-            <label for="staff_id">Staff ID</label>
-            <input type="text" id="staff_id" name="staff_id" value="{{ form.get('staff_id', 'LIB-01') }}" placeholder="LIB-01" required>
-          </div>
+    <form method="post" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="field">
+        <label for="adminName">Full Name *</label>
+        <input id="adminName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ form.get('full_name', '') }}">
+      </div>
+      <div class="form-row-2">
+        <div class="field">
+          <label for="adminEmail">Email Address *</label>
+          <input id="adminEmail" type="email" name="email" class="input" required maxlength="160" value="{{ form.get('email', '') }}">
         </div>
-
-        <div class="form-group">
-          <label for="email">Librarian Email</label>
-          <input type="email" id="email" name="email" value="{{ form.get('email', '') }}" placeholder="librarian@college.edu" required>
+        <div class="field">
+          <label for="adminUser">Username (optional)</label>
+          <input id="adminUser" type="text" name="username" class="input" maxlength="40" value="{{ form.get('username', '') }}" placeholder="e.g., librarian">
         </div>
-
-        <div class="form-grid">
-          <div class="form-group">
-            <label for="password">Password</label>
-            <input type="password" id="password" name="password" minlength="8" required>
-            <span class="form-hint">Minimum 8 characters.</span>
-          </div>
-
-          <div class="form-group">
-            <label for="confirm_password">Confirm Password</label>
-            <input type="password" id="confirm_password" name="confirm_password" minlength="8" required>
-          </div>
+      </div>
+      <div class="field">
+        <label for="adminPhone">Phone Number (optional)</label>
+        <input id="adminPhone" type="tel" name="phone" class="input" maxlength="20" value="{{ form.get('phone', '') }}">
+      </div>
+      <div class="form-row-2">
+        <div class="field">
+          <label for="adminPw">Password *</label>
+          <input id="adminPw" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="8+ characters">
         </div>
-
-        <button type="submit" class="btn btn-primary btn-block">Create Librarian Account</button>
-      </form>
-    </div>
+        <div class="field">
+          <label for="adminPw2">Confirm Password *</label>
+          <input id="adminPw2" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Complete Librarian Setup</button>
+    </form>
   </div>
+</div>
 {% endblock %}

@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}{{ listing.title }} — BookBridge Exchange{% endblock %}
+
+{% block content %}
+{% set cover_url = cover_url_for(listing.image) %}
+{% set pal = cover_palette(listing.title) %}
+<section class="section" style="padding-top:34px;">
+  <div class="container">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="{{ url_for('index') }}">Home</a>
+      <span>/</span>
+      <a href="{{ url_for('exchange') }}">Book Exchange</a>
+      <span>/</span>
+      <span>{{ listing.title }}</span>
+    </nav>
+
+    <div class="detail-grid">
+      <div class="detail-cover">
+        {% if cover_url %}
+          <img src="{{ cover_url }}" alt="{{ listing.title }} photo">
+        {% else %}
+          <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
+            <span class="cloth-spine"></span>
+            <span class="cloth-cat">{{ listing.category }}</span>
+            <span class="cloth-title">{{ listing.title }}</span>
+            <span class="cloth-author">{{ listing.author }}</span>
+          </div>
+        {% endif %}
+      </div>
+
+      <div>
+        <span class="eyebrow">Community Exchange &middot; {{ listing.category }}</span>
+        <h1 class="detail-title">{{ listing.title }}</h1>
+        <p class="detail-author">by {{ listing.author }}</p>
+        <p style="font-size:1.02rem;line-height:1.7;">{{ listing.description }}</p>
+
+        <div class="detail-specs">
+          <div>
+            <span class="spec-label">Shared By</span>
+            <span class="spec-value">{{ listing.owner_name }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Condition</span>
+            <span class="spec-value">{{ listing.condition }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Status</span>
+            <span class="spec-value status-text status-{{ listing.status|lower }}">{{ listing.status }}</span>
+          </div>
+          <div>
+            <span class="spec-label">Preferred Exchange</span>
+            <span class="spec-value">{{ listing.preferred_exchange or 'Open to offers' }}</span>
+          </div>
+        </div>
+
+        <div class="action-panel">
+          {% if current_user and current_user.user_id == listing.user_id %}
+            <h3>This Is Your Listing</h3>
+            <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Review incoming offers and confirm completed exchanges from your dashboard.</p>
+            <a href="{{ url_for('my_exchange') }}" class="btn btn-primary btn-sm">Open My Exchange</a>
+          {% elif existing_request %}
+            <h3>Exchange Request Sent</h3>
+            <p style="margin-bottom:14px;">
+              You already have an active request with status
+              <strong class="status-text status-{{ existing_request.status|lower }}">{{ existing_request.status }}</strong>.
+            </p>
+            <a href="{{ url_for('my_exchange') }}" class="btn btn-primary btn-sm">Track in My Exchange</a>
+          {% elif listing.status != 'Available' %}
+            <h3>No Longer Available</h3>
+            <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:0;">This book is currently reserved in another exchange or has already been swapped.</p>
+          {% elif not current_user %}
+            <h3>Interested in This Book?</h3>
+            <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in to send an exchange proposal to {{ listing.owner_name }}.</p>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              <a href="{{ url_for('login', next=url_for('exchange_details', listing_id=listing.listing_id)) }}" class="btn btn-primary">Login to Request</a>
+              <a href="{{ url_for('register', next=url_for('exchange_details', listing_id=listing.listing_id)) }}" class="btn btn-secondary">Register</a>
+            </div>
+          {% else %}
+            <h3>Request an Exchange</h3>
+            <p style="font-size:0.9rem;color:var(--ink-soft);margin-bottom:14px;">Offer one of your available listings or send a short message describing what you can trade.</p>
+            <form method="post" action="{{ url_for('exchange_details', listing_id=listing.listing_id) }}" class="form-stack">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <div class="field">
+                <label for="offeredBook">Offer One of Your Books (optional)</label>
+                <select id="offeredBook" name="offered_book_id" class="select">
+                  <option value="">No specific listing attached yet</option>
+                  {% for mine in my_listings %}
+                    <option value="{{ mine.listing_id }}">{{ mine.title }} — {{ mine.author }} ({{ mine.condition }})</option>
+                  {% endfor %}
+                </select>
+                {% if not my_listings %}
+                  <span class="field-hint">You have no available listings yet. <a href="{{ url_for('list_exchange_book') }}">List a book</a> to offer a direct swap.</span>
+                {% endif %}
+              </div>
+              <div class="field">
+                <label for="exchangeMsg">Message to {{ listing.owner_name }}</label>
+                <textarea id="exchangeMsg" name="message" class="textarea" maxlength="600" placeholder="Hi! I would love to exchange for this book. Let me know what works for you."></textarea>
+              </div>
+              <div>
+                <button type="submit" class="btn btn-primary">Send Exchange Request</button>
+              </div>
+            </form>
+          {% endif %}
+        </div>
+
+        {% if current_user and current_user.user_id != listing.user_id %}
+          <details style="margin-top:20px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 16px;background:var(--surface);">
+            <summary style="cursor:pointer;font-size:0.86rem;font-weight:600;color:var(--ink-soft);">Report this listing for review</summary>
+            <form method="post" action="{{ url_for('report_listing', listing_id=listing.listing_id) }}" class="form-stack" style="margin-top:12px;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <div class="field">
+                <label for="reportReason">Reason</label>
+                <input id="reportReason" type="text" name="reason" class="input" maxlength="300" required placeholder="Incorrect details, inappropriate content, or spam">
+              </div>
+              <div>
+                <button type="submit" class="btn btn-secondary btn-sm">Submit Report</button>
+              </div>
+            </form>
+          </details>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}

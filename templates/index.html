@@ -1,258 +1,199 @@
 {% extends "base.html" %}
-{% block title %}BookBridge — CSE Digital Library &amp; College Library Book Exchange{% endblock %}
+{% block title %}BookBridge — CSE Digital Library &amp; Community Book Exchange{% endblock %}
 
 {% block content %}
-  <!-- Hero Section -->
-  <section class="hero">
-    <img src="{{ url_for('static', filename='images/cse_hero_library.jpg') }}" alt="Bright modern university computer science library with navy bookshelves" class="hero-media" referrerpolicy="no-referrer">
-    <div class="hero-scrim" aria-hidden="true"></div>
+<section class="hero">
+  <img src="{{ url_for('static', filename='images/cse_hero_library.jpg') }}" alt="Computer Science and Engineering library shelves with textbooks" class="hero-bg">
+  <div class="hero-scrim" aria-hidden="true"></div>
+  <div class="container">
     <div class="hero-content">
-      <div class="hero-inner">
-        <p class="hero-eyebrow">BookBridge · Connected to the Physical College Library</p>
-        <h1>Your Gateway to Computer Science Knowledge.</h1>
-        <p class="hero-subtitle">Explore CSE textbooks, check live physical copy availability, reserve online, and collect or return books directly at the college library counter.</p>
-
-        <form method="get" action="{{ url_for('explore') }}" class="hero-search">
-          <label for="heroSearch" class="sr-only">Search books by title, author, subject, or shelf</label>
-          <input type="text" id="heroSearch" name="q" placeholder="Search by title, author, subject, or shelf (e.g. Algorithms, CSE-DSA-202)...">
-          <button type="submit" class="btn btn-primary">Search</button>
-        </form>
-
-        <div class="hero-actions">
-          <a href="{{ url_for('explore') }}" class="btn btn-light">Explore Books</a>
-          {% if current_student %}
-            <a href="{{ url_for('student_dashboard') }}" class="btn hero-outline-btn">Student Dashboard</a>
-          {% else %}
-            <a href="{{ url_for('student_register') }}" class="btn hero-outline-btn">Register as Student</a>
-          {% endif %}
-        </div>
+      <div class="hero-brand-lockup">
+        <h1 class="hero-project-title">BOOKBRIDGE</h1>
+        <p class="hero-project-tagline">DIGITAL PUBLIC LIBRARY &amp; BOOK EXCHANGE SYSTEM</p>
+        <p class="hero-subtitle">A CSE-focused platform for discovering, borrowing and exchanging technical books.</p>
+      </div>
+      <h2 class="hero-gateway-heading">Your Gateway to <em>Computer Science</em> Knowledge.</h2>
+      <p class="hero-desc">
+        Explore curated CSE textbooks across 13 core engineering subjects, check live physical copy availability, submit borrowing requests, and exchange technical books with fellow students.
+      </p>
+      <div class="hero-actions">
+        <a href="{{ url_for('explore') }}" class="btn btn-light btn-lg">Explore CSE Books</a>
+        <a href="{{ url_for('exchange') }}" class="btn btn-gold btn-lg">Book Exchange</a>
+        {% if current_user and current_user.role == 'admin' %}
+          <a href="{{ url_for('librarian_dashboard') }}" class="btn btn-outline-light btn-lg">Librarian Dashboard</a>
+        {% elif current_user %}
+          <a href="{{ url_for('dashboard') }}" class="btn btn-outline-light btn-lg">My Dashboard</a>
+        {% else %}
+          <a href="{{ url_for('librarian_login') }}" class="btn btn-outline-light btn-lg">Librarian Login</a>
+        {% endif %}
       </div>
     </div>
-  </section>
+  </div>
+</section>
 
-  <!-- Quick Catalog Summary -->
-  <section class="stats-strip" aria-label="Library overview">
-    <div class="container">
-      <div class="stats-grid">
-        <div class="stat-cell">
-          <div class="stat-value">{{ total_books }}</div>
-          <div class="stat-label">Registered CSE Titles</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-value">{{ available_copies }}</div>
-          <div class="stat-label">Physical Copies Available</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-value">{{ total_copies }}</div>
-          <div class="stat-label">Total Library Copies</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-value">{{ categories|length }}</div>
-          <div class="stat-label">CSE Subject Categories</div>
-        </div>
+<section class="stats-strip" aria-label="CSE Library statistics">
+  <div class="container">
+    <div class="stats-grid">
+      <div class="stat-cell">
+        <span class="stat-num">{{ stats.total_books }}</span>
+        <span class="stat-label">CSE Textbooks</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-num">{{ stats.registered_students }}</span>
+        <span class="stat-label">Registered Students</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-num">{{ stats.available_books }}</span>
+        <span class="stat-label">Available Titles</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-num">{{ stats.successful_exchanges }}</span>
+        <span class="stat-label">Completed Exchanges</span>
       </div>
     </div>
-  </section>
+  </div>
+</section>
 
-  <!-- Featured Books -->
-  <section class="section">
-    <div class="container">
-      <div class="section-header-row">
-        <div>
-          <p class="section-kicker">Recommended Reads</p>
-          <h2 class="section-heading">Featured Books</h2>
-          <p class="section-subtitle">Core textbooks and practical references stocked physically in our CSE department library.</p>
-        </div>
-        <a href="{{ url_for('explore') }}" class="text-link">View all {{ total_books }} books &rarr;</a>
+<section class="section">
+  <div class="container">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Core Curriculum</span>
+        <h2 class="section-title">Featured CSE Textbooks</h2>
+        <p class="section-lead">Essential references in programming, algorithms, operating systems, databases, networks, software engineering, architecture, and AI.</p>
       </div>
+      <a href="{{ url_for('explore') }}" class="btn btn-secondary">Explore All Textbooks</a>
+    </div>
 
-      <div class="book-grid">
-        {% for book in featured_books %}
-          {% set img_url = cover_url_for(book.cover_image) %}
-          {% set pal = cover_palette(book.title) %}
-          <article class="book-card">
-            <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="book-cover-frame">
-              {% if img_url %}
-                <img src="{{ img_url }}" alt="{{ book.title }} cover" loading="lazy" referrerpolicy="no-referrer">
-              {% else %}
-                <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
-                  <span class="cloth-spine"></span>
-                  <span class="cloth-cat">{{ book.category }}</span>
-                  <span class="cloth-title">{{ book.title }}</span>
-                  <span class="cloth-author">{{ book.author }}</span>
-                </div>
-              {% endif %}
-            </a>
-            <div class="book-card-body">
-              <div class="book-meta-line">
-                <span>{{ book.category }}</span>
-                <span aria-hidden="true">·</span>
-                <span class="status-text status-{{ book.availability_status|lower }}">{{ book.availability_status }}</span>
+    <div class="books-grid">
+      {% for book in featured_books %}
+        {% set cover_url = cover_url_for(book.cover_image) %}
+        {% set pal = cover_palette(book.title) %}
+        <article class="book-card">
+          <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="book-cover-frame">
+            {% if cover_url %}
+              <img src="{{ cover_url }}" alt="{{ book.title }} cover" loading="lazy">
+            {% else %}
+              <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
+                <span class="cloth-spine"></span>
+                <span class="cloth-cat">{{ book.category }}</span>
+                <span class="cloth-title">{{ book.title }}</span>
+                <span class="cloth-author">{{ book.author }}</span>
               </div>
-              <h3 class="book-card-title">
-                <a href="{{ url_for('book_details', book_id=book.book_id) }}">{{ book.title }}</a>
-              </h3>
-              <p class="book-card-author">{{ book.author }}</p>
-              <div class="copy-meta-line">
-                <span class="tabular">{{ book.available_copies }}/{{ book.total_copies }} copies available</span>
-                <span class="shelf-code">{{ book.shelf_location }}</span>
-              </div>
-              <div class="book-card-actions">
-                <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="btn btn-secondary btn-sm">View Details</a>
-                {% if book.available_copies > 0 %}
-                  <a href="{{ url_for('borrow_book', book_id=book.book_id) }}" class="btn btn-primary btn-sm">Request Book</a>
-                {% else %}
-                  <span class="btn btn-ghost btn-sm" aria-disabled="true">No Copies</span>
-                {% endif %}
-              </div>
-            </div>
-          </article>
-        {% endfor %}
-      </div>
-    </div>
-  </section>
-
-  <!-- Library Collection Information (Editable by Librarian) -->
-  <section class="section section-blue" id="collection-info">
-    <div class="container">
-      <div class="section-header-row" style="margin-bottom: 1.5rem;">
-        <div>
-          <p class="section-kicker">Physical College Library</p>
-          <h2 class="section-heading">Library Collection &amp; Return Information</h2>
-        </div>
-      </div>
-
-      <div class="collection-banner">
-        <p>{{ library_info.banner_text }}</p>
-      </div>
-
-      <div class="collection-cards">
-        <div class="collection-card">
-          <h3>Opening Hours &amp; Counter</h3>
-          <p><strong>{{ library_info.counter_location }}</strong></p>
-          <p style="margin-top: 0.35rem;">{{ library_info.opening_hours }}</p>
-          <p style="margin-top: 0.35rem; font-size: 0.84rem;">Desk Email: {{ library_info.contact_email }} · Standard Loan: {{ library_info.loan_duration_days }} days</p>
-        </div>
-
-        <div class="collection-card">
-          <h3>Collection Instructions</h3>
-          <p>{{ library_info.collection_instructions }}</p>
-        </div>
-
-        <div class="collection-card">
-          <h3>Return Instructions</h3>
-          <p>{{ library_info.return_instructions }}</p>
-        </div>
-      </div>
-
-      <div class="workflow-steps" aria-label="How physical borrowing works">
-        <div class="workflow-step">
-          <span class="workflow-num">01–02</span>
-          <h4>Search &amp; Request</h4>
-          <p>Find an available CSE book and submit a borrowing request online.</p>
-        </div>
-        <div class="workflow-step">
-          <span class="workflow-num">03–04</span>
-          <h4>Librarian Review</h4>
-          <p>Librarian reviews inventory and approves (reserving 1 copy) or rejects.</p>
-        </div>
-        <div class="workflow-step">
-          <span class="workflow-num">05</span>
-          <h4>Visit Counter</h4>
-          <p>Bring your College ID card to the designated CSE library counter.</p>
-        </div>
-        <div class="workflow-step">
-          <span class="workflow-num">06–07</span>
-          <h4>Verify &amp; Handover</h4>
-          <p>Librarian verifies your ID, sets the return date, and hands over the book.</p>
-        </div>
-        <div class="workflow-step">
-          <span class="workflow-num">08–10</span>
-          <h4>Return &amp; Restock</h4>
-          <p>Return physically to the desk; librarian marks Returned and copies update.</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Popular Categories -->
-  <section class="section" id="categories">
-    <div class="container">
-      <div class="section-header-row">
-        <div>
-          <p class="section-kicker">Browse by Subject</p>
-          <h2 class="section-heading">Popular Categories</h2>
-          <p class="section-subtitle">Pick any Computer Science subject to jump straight to matching books.</p>
-        </div>
-      </div>
-
-      <div class="category-grid">
-        {% for cat in categories %}
-          {% set count = category_counts.get(cat, 0) %}
-          <a href="{{ url_for('explore', category=cat) }}" class="category-tile">
-            <span class="category-name">{{ cat }}</span>
-            <span class="category-count">{{ count }} {{ 'book' if count == 1 else 'books' }}</span>
+            {% endif %}
           </a>
-        {% endfor %}
+          <div class="book-card-body">
+            <div class="book-meta-line">
+              <span>#{{ book.book_id }}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span class="status-text status-{{ book.availability_status|lower|replace(' ', '-') }}">{{ book.availability_status }}</span>
+            </div>
+            <h3 class="book-card-title">
+              <a href="{{ url_for('book_details', book_id=book.book_id) }}">{{ book.title }}</a>
+            </h3>
+            <p class="book-card-author">{{ book.author }}</p>
+            <div class="copy-meta-line">
+              <span class="tabular">{{ book.available_copies }}/{{ book.total_copies }} copies</span>
+            </div>
+            <div class="book-card-actions">
+              <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="btn btn-secondary btn-sm">View Details</a>
+            </div>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<section id="categories" class="section section-cream">
+  <div class="container">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">13 Specialised Subjects</span>
+        <h2 class="section-title">CSE Book Categories</h2>
+        <p class="section-lead">Browse our textbook collection organized strictly around Computer Science and Engineering coursework.</p>
       </div>
     </div>
-  </section>
 
-  <!-- Recently Added Books -->
-  <section class="section section-white">
-    <div class="container">
-      <div class="section-header-row">
-        <div>
-          <p class="section-kicker">Latest Additions</p>
-          <h2 class="section-heading">Recently Added Books</h2>
-          <p class="section-subtitle">The newest physical titles added to the BookBridge CSE catalog.</p>
-        </div>
-        <a href="{{ url_for('explore', sort='newest') }}" class="text-link">See newest first &rarr;</a>
+    <div class="categories-grid">
+      {% for cat in categories %}
+        <a href="{{ url_for('explore', category=cat) }}" class="category-tile">
+          <span class="category-tile-num">{{ "%02d"|format(loop.index) }}</span>
+          <span class="category-tile-name">{{ cat }}</span>
+          <span class="category-tile-count tabular">{{ category_counts.get(cat, 0) }} {{ 'book' if category_counts.get(cat, 0) == 1 else 'books' }}</span>
+        </a>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="container">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Clear Workflow</span>
+        <h2 class="section-title">How BookBridge CSE Works</h2>
+        <p class="section-lead">Separate, transparent workflows for librarian-managed textbook borrowing and student-to-student textbook exchange.</p>
       </div>
+    </div>
 
-      <div class="book-grid">
-        {% for book in recent_books %}
-          {% set img_url = cover_url_for(book.cover_image) %}
-          {% set pal = cover_palette(book.title) %}
-          <article class="book-card">
-            <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="book-cover-frame">
-              {% if img_url %}
-                <img src="{{ img_url }}" alt="{{ book.title }} cover" loading="lazy" referrerpolicy="no-referrer">
-              {% else %}
-                <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
-                  <span class="cloth-spine"></span>
-                  <span class="cloth-cat">{{ book.category }}</span>
-                  <span class="cloth-title">{{ book.title }}</span>
-                  <span class="cloth-author">{{ book.author }}</span>
-                </div>
-              {% endif %}
-            </a>
-            <div class="book-card-body">
-              <div class="book-meta-line">
-                <span>{{ book.category }}</span>
-                <span aria-hidden="true">·</span>
-                <span class="status-text status-{{ book.availability_status|lower }}">{{ book.availability_status }}</span>
-              </div>
-              <h3 class="book-card-title">
-                <a href="{{ url_for('book_details', book_id=book.book_id) }}">{{ book.title }}</a>
-              </h3>
-              <p class="book-card-author">{{ book.author }}</p>
-              <div class="copy-meta-line">
-                <span class="tabular">{{ book.available_copies }}/{{ book.total_copies }} copies available</span>
-                <span class="shelf-code">{{ book.shelf_location }}</span>
-              </div>
-              <div class="book-card-actions">
-                <a href="{{ url_for('book_details', book_id=book.book_id) }}" class="btn btn-secondary btn-sm">View Details</a>
-                {% if book.available_copies > 0 %}
-                  <a href="{{ url_for('borrow_book', book_id=book.book_id) }}" class="btn btn-primary btn-sm">Request Book</a>
-                {% else %}
-                  <span class="btn btn-ghost btn-sm" aria-disabled="true">No Copies</span>
-                {% endif %}
-              </div>
+    <div class="steps-grid">
+      <div class="step-card">
+        <div class="step-num">01</div>
+        <h3>Search CSE Textbooks</h3>
+        <p>Filter by title, author, Book ID, availability status, or any of the 13 CSE subject categories.</p>
+      </div>
+      <div class="step-card">
+        <div class="step-num">02</div>
+        <h3>Request &amp; Librarian Approval</h3>
+        <p>Students request a 14-day loan. The librarian approves, issues copies based on real inventory, and manages physical returns.</p>
+      </div>
+      <div class="step-card">
+        <div class="step-num">03</div>
+        <h3>Exchange With Peers</h3>
+        <p>List personal technical textbooks you finished, accept incoming swap offers, and confirm completion once exchanged.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section section-cream">
+  <div class="container">
+    <div class="split-feature">
+      <div class="split-media">
+        <img src="{{ url_for('static', filename='images/community_exchange_readers.jpg') }}" alt="Students exchanging CSE textbooks at a wooden table">
+      </div>
+      <div>
+        <span class="eyebrow">Community CSE Book Exchange</span>
+        <h2 class="section-title">Share Technical Textbooks With Classmates</h2>
+        <p class="section-lead" style="margin-bottom:22px;">
+          Finished a semester? List your clean CSE textbooks so juniors and peers can propose a direct swap — kept completely separate from official library loan records.
+        </p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;">
+          <a href="{{ url_for('exchange') }}" class="btn btn-primary">Browse Exchange Books</a>
+          <a href="{{ url_for('list_exchange_book') }}" class="btn btn-secondary">List Your Textbook</a>
+        </div>
+      </div>
+    </div>
+
+    {% if recent_exchanges %}
+      <div class="mini-exchange-list">
+        {% for item in recent_exchanges %}
+          <article class="exchange-card-mini">
+            <div class="book-meta-line">
+              <span>{{ item.category }}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>{{ item.condition }}</span>
+            </div>
+            <h4><a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}">{{ item.title }}</a></h4>
+            <p>{{ item.author }} &mdash; listed by {{ item.owner_name }}</p>
+            <div style="margin-top:auto;">
+              <a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}" class="btn btn-secondary btn-sm">View Listing</a>
             </div>
           </article>
         {% endfor %}
       </div>
-    </div>
-  </section>
+    {% endif %}
+  </div>
+</section>
 {% endblock %}

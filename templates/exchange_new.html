@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}List Your Book — BookBridge Exchange{% endblock %}
+
+{% block content %}
+<section class="page-banner">
+  <div class="container">
+    <span class="eyebrow">Community Book Exchange</span>
+    <h1>List a Book for Exchange</h1>
+    <p>Share details about a book from your personal shelf so other readers can offer a thoughtful trade.</p>
+  </div>
+</section>
+
+<section class="section" style="padding-top:36px;">
+  <div class="container" style="max-width:740px;">
+    <div class="panel">
+      <form method="post" action="{{ url_for('list_exchange_book') }}" enctype="multipart/form-data" class="form-stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="exTitle">Book Title *</label>
+            <input id="exTitle" type="text" name="title" class="input" required maxlength="180" value="{{ form.get('title', '') }}" placeholder="e.g., Deep Work">
+          </div>
+          <div class="field">
+            <label for="exAuthor">Author *</label>
+            <input id="exAuthor" type="text" name="author" class="input" required maxlength="140" value="{{ form.get('author', '') }}" placeholder="e.g., Cal Newport">
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="exCategory">Category *</label>
+            <select id="exCategory" name="category" class="select" required>
+              <option value="">Choose a category</option>
+              {% for cat in categories %}
+                <option value="{{ cat }}" {% if form.get('category') == cat %}selected{% endif %}>{{ cat }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="exCondition">Book Condition *</label>
+            <select id="exCondition" name="condition" class="select" required>
+              {% for cond in conditions %}
+                <option value="{{ cond }}" {% if form.get('condition', 'Good') == cond %}selected{% endif %}>{{ cond }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="exDesc">Description &amp; Notes *</label>
+          <textarea id="exDesc" name="description" class="textarea" required maxlength="1500" placeholder="Share a quick summary, edition notes, or any wear readers should know about.">{{ form.get('description', '') }}</textarea>
+        </div>
+
+        <div class="field">
+          <label for="exPref">Preferred Exchange Book (optional)</label>
+          <input id="exPref" type="text" name="preferred_exchange" class="input" maxlength="200" value="{{ form.get('preferred_exchange', '') }}" placeholder="e.g., Any biography, mystery novel, or Atomic Habits">
+        </div>
+
+        <div class="field">
+          <label for="exImage">Cover Photo (optional, PNG/JPG/WEBP up to 5 MB)</label>
+          <input id="exImage" type="file" name="image" class="input" accept=".png,.jpg,.jpeg,.webp" data-preview-target="exchangeCoverPreview">
+          <img id="exchangeCoverPreview" class="upload-preview" alt="Selected cover preview" hidden>
+        </div>
+
+        <div style="display:flex;gap:12px;flex-wrap:wrap;padding-top:6px;">
+          <button type="submit" class="btn btn-primary btn-lg">Publish Exchange Listing</button>
+          <a href="{{ url_for('exchange') }}" class="btn btn-secondary btn-lg">Cancel</a>
+        </div>
+      </form>
+    </div>
+  </div>
+</section>
+{% endblock %}

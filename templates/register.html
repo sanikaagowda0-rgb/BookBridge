@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Create Account — BookBridge{% endblock %}
+
+{% block content %}
+<div class="auth-wrap" style="max-width:540px;">
+  <div class="auth-card">
+    <span class="eyebrow">Join the Community</span>
+    <h1>Create Your Reader Account</h1>
+    <p class="auth-sub">Borrow books from the public library catalogue and exchange personal reads with fellow readers.</p>
+
+    <form method="post" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="field">
+        <label for="regName">Full Name *</label>
+        <input id="regName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ form.get('full_name', '') }}" placeholder="Your full name">
+      </div>
+      <div class="field">
+        <label for="regEmail">Email Address *</label>
+        <input id="regEmail" type="email" name="email" class="input" required maxlength="160" autocomplete="email" value="{{ form.get('email', '') }}" placeholder="you@example.com">
+      </div>
+      <div class="field">
+        <label for="regPhone">Phone Number (optional)</label>
+        <input id="regPhone" type="tel" name="phone" class="input" maxlength="20" value="{{ form.get('phone', '') }}" placeholder="+91 98765 43210">
+      </div>
+      <div class="form-row-2">
+        <div class="field">
+          <label for="regPassword">Password *</label>
+          <input id="regPassword" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters">
+        </div>
+        <div class="field">
+          <label for="regConfirm">Confirm Password *</label>
+          <input id="regConfirm" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password" placeholder="Repeat password">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Register</button>
+    </form>
+
+    <div class="auth-footer">
+      Already have an account? <a href="{{ url_for('login') }}"><strong>Sign in</strong></a>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,16 +1,16 @@
 {% extends "base.html" %}
-{% block title %}{{ code }} {{ title }} — BookBridge{% endblock %}
+{% block title %}{{ title }} — BookBridge{% endblock %}
 
 {% block content %}
-  <section class="section">
-    <div class="container" style="max-width: 540px; text-align: center; padding: 2.5rem 1.5rem;">
-      <p class="section-kicker tabular">Error {{ code }}</p>
-      <h1 class="section-heading" style="margin-bottom: 0.65rem;">{{ title }}</h1>
-      <p style="color: var(--ink-muted); margin-bottom: 1.75rem;">{{ message }}</p>
-      <div style="display: flex; justify-content: center; gap: 0.75rem; flex-wrap: wrap;">
-        <a href="{{ url_for('index') }}" class="btn btn-primary">Go Home</a>
-        <a href="{{ url_for('explore') }}" class="btn btn-secondary">Explore Books</a>
-      </div>
+<div class="container">
+  <div class="error-wrap">
+    <div class="error-code">{{ code }}</div>
+    <h1 style="font-size:1.85rem;">{{ title }}</h1>
+    <p style="color:var(--ink-soft);margin-bottom:26px;">{{ message }}</p>
+    <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+      <a href="{{ url_for('index') }}" class="btn btn-primary">Return Home</a>
+      <a href="{{ url_for('explore') }}" class="btn btn-secondary">Explore Library</a>
     </div>
-  </section>
+  </div>
+</div>
 {% endblock %}

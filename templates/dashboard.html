@@ -1,0 +1,304 @@
+{% extends "base.html" %}
+{% block title %}Student Dashboard — BookBridge CSE{% endblock %}
+
+{% block content %}
+<section class="page-banner">
+  <div class="container">
+    <div class="banner-row">
+      <div>
+        <span class="eyebrow">Student Dashboard</span>
+        <h1>Welcome back, {{ current_user.full_name }}!</h1>
+        <p>Track currently issued CSE textbooks, pending borrow requests, returned books, and peer exchange offers.</p>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <a href="{{ url_for('explore') }}" class="btn btn-secondary">Browse CSE Books</a>
+        <a href="{{ url_for('list_exchange_book') }}" class="btn btn-primary">List Textbook</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:28px;">
+  <div class="container">
+    <nav class="tabs-bar" aria-label="Student dashboard sections">
+      <a href="{{ url_for('dashboard') }}" class="tab-link {% if tab == 'overview' %}active{% endif %}">Overview</a>
+      <a href="{{ url_for('my_library') }}" class="tab-link {% if tab == 'library' %}active{% endif %}">My Books</a>
+      <a href="{{ url_for('my_exchange') }}" class="tab-link {% if tab == 'exchange' %}active{% endif %}">My Exchange</a>
+      <a href="{{ url_for('profile') }}" class="tab-link {% if tab == 'profile' %}active{% endif %}">Profile</a>
+    </nav>
+
+    {% if tab == 'overview' %}
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Issued Textbooks</span>
+          <span class="kpi-value">{{ issued_borrowings|length }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Pending Requests</span>
+          <span class="kpi-value">{{ pending_borrowings|length }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Returned Books</span>
+          <span class="kpi-value">{{ reading_history|length }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Exchange Listings</span>
+          <span class="kpi-value">{{ listings|length }}</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Currently Issued &amp; Pending Library Books</h2>
+          <a href="{{ url_for('my_library') }}" class="btn btn-secondary btn-sm">Open My Books</a>
+        </div>
+        {% if active_borrowings %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Book</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {% for b in active_borrowings %}
+                  <tr>
+                    <td><a href="{{ url_for('book_details', book_id=b.book_id) }}"><strong>{{ b.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ b.author }}</small></td>
+                    <td class="tabular">{{ b.request_date }}</td>
+                    <td class="tabular">{{ b.borrow_date or '—' }}</td>
+                    <td class="tabular">{{ b.due_date or '—' }}</td>
+                    <td><span class="status-text status-{{ b.status|lower }}">{{ b.status }}</span></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No active borrowed books or pending requests. <a href="{{ url_for('explore') }}">Explore CSE textbooks</a> to submit a request.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Exchange Summary</h2>
+          <a href="{{ url_for('my_exchange') }}" class="btn btn-secondary btn-sm">Manage Exchanges</a>
+        </div>
+        <p style="color:var(--ink-soft);margin:0;">
+          You have <strong class="tabular">{{ incoming|length }}</strong> incoming and <strong class="tabular">{{ outgoing|length }}</strong> outgoing exchange requests across <strong class="tabular">{{ listings|length }}</strong> personal textbook listings.
+        </p>
+      </div>
+    {% endif %}
+
+    {% if tab == 'library' %}
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Currently Borrowed &amp; Pending Requests</h2>
+          <a href="{{ url_for('explore') }}" class="btn btn-primary btn-sm">Request Another Textbook</a>
+        </div>
+        {% if active_borrowings %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Textbook</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {% for b in active_borrowings %}
+                  <tr>
+                    <td class="tabular">#{{ b.borrowing_id }}</td>
+                    <td><a href="{{ url_for('book_details', book_id=b.book_id) }}"><strong>{{ b.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ b.author }} &middot; {{ b.category }}</small></td>
+                    <td class="tabular">{{ b.request_date }}</td>
+                    <td class="tabular">{{ b.borrow_date or '—' }}</td>
+                    <td class="tabular">{{ b.due_date or '—' }}</td>
+                    <td><span class="status-text status-{{ b.status|lower }}">{{ b.status }}</span></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <p style="font-size:0.84rem;color:var(--ink-faint);margin:14px 0 0;">Returns are verified and marked complete by the librarian when the physical textbook is handed back.</p>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No active issued books or pending requests right now.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Returned Books History</h2></div>
+        {% if reading_history %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Textbook</th><th>Issued</th><th>Returned</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {% for b in reading_history %}
+                  <tr>
+                    <td><a href="{{ url_for('book_details', book_id=b.book_id) }}"><strong>{{ b.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ b.author }}</small></td>
+                    <td class="tabular">{{ b.borrow_date or b.request_date }}</td>
+                    <td class="tabular">{{ b.return_date or '—' }}</td>
+                    <td><span class="status-text status-returned">{{ b.status }}</span></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">Returned textbooks will appear here once processed by the librarian.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if tab == 'exchange' %}
+      <div class="panel">
+        <div class="panel-head">
+          <h2>My Exchange Listings</h2>
+          <a href="{{ url_for('list_exchange_book') }}" class="btn btn-primary btn-sm">List Your Textbook</a>
+        </div>
+        {% if listings %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Textbook</th><th>Category</th><th>Condition</th><th>Preferred Exchange</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {% for l in listings %}
+                  <tr>
+                    <td><a href="{{ url_for('exchange_details', listing_id=l.listing_id) }}"><strong>{{ l.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ l.author }}</small></td>
+                    <td>{{ l.category }}</td>
+                    <td>{{ l.condition }}</td>
+                    <td>{{ l.preferred_exchange or 'Open to offers' }}</td>
+                    <td><span class="status-text status-{{ l.status|lower }}">{{ l.status }}</span></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">You have not listed any personal CSE textbooks for exchange yet.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Incoming Exchange Requests</h2></div>
+        {% if incoming %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Listed Book</th><th>Student</th><th>Offered Book</th><th>Message</th><th>Status</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                {% for r in incoming %}
+                  <tr>
+                    <td><strong>{{ r.listing_title }}</strong></td>
+                    <td>{{ r.requester_name }}<br><small style="color:var(--ink-faint);">{{ r.request_date }}</small></td>
+                    <td>{{ r.offered_title or 'Not specified' }}</td>
+                    <td style="max-width:220px;">{{ r.message or '—' }}</td>
+                    <td>
+                      <span class="status-text status-{{ r.status|lower }}">{{ r.status }}</span>
+                      {% if r.status == 'Accepted' %}
+                        <br><small style="color:var(--ink-faint);">Owner: {{ 'Yes' if r.owner_confirmed else 'Pending' }} &middot; Student: {{ 'Yes' if r.requester_confirmed else 'Pending' }}</small>
+                      {% endif %}
+                    </td>
+                    <td>
+                      <div class="table-actions">
+                        {% if r.status == 'Pending' %}
+                          <form method="post" action="{{ url_for('respond_exchange_request', request_id=r.request_id) }}" class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="accept">
+                            <button type="submit" class="btn btn-primary btn-sm">Accept</button>
+                          </form>
+                          <form method="post" action="{{ url_for('respond_exchange_request', request_id=r.request_id) }}" class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="reject">
+                            <button type="submit" class="btn btn-secondary btn-sm">Reject</button>
+                          </form>
+                        {% elif r.status == 'Accepted' and not r.owner_confirmed %}
+                          <form method="post" action="{{ url_for('confirm_exchange_completion', request_id=r.request_id) }}" class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-gold btn-sm">Confirm Completed</button>
+                          </form>
+                        {% elif r.status == 'Accepted' %}
+                          <span style="font-size:0.8rem;color:var(--ink-faint);">Waiting for student</span>
+                        {% else %}
+                          <span style="font-size:0.8rem;color:var(--ink-faint);">—</span>
+                        {% endif %}
+                      </div>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No incoming exchange requests yet.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Outgoing Exchange Requests</h2></div>
+        {% if outgoing %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Requested Book</th><th>Owner</th><th>Your Offered Book</th><th>Date</th><th>Status</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                {% for r in outgoing %}
+                  <tr>
+                    <td><strong>{{ r.listing_title }}</strong></td>
+                    <td>{{ r.owner_name }}</td>
+                    <td>{{ r.offered_title or 'Not specified' }}</td>
+                    <td class="tabular">{{ r.request_date }}</td>
+                    <td>
+                      <span class="status-text status-{{ r.status|lower }}">{{ r.status }}</span>
+                      {% if r.status == 'Accepted' %}
+                        <br><small style="color:var(--ink-faint);">Owner: {{ 'Yes' if r.owner_confirmed else 'Pending' }} &middot; You: {{ 'Yes' if r.requester_confirmed else 'Pending' }}</small>
+                      {% endif %}
+                    </td>
+                    <td>
+                      {% if r.status == 'Accepted' and not r.requester_confirmed %}
+                        <form method="post" action="{{ url_for('confirm_exchange_completion', request_id=r.request_id) }}" class="inline-form">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <button type="submit" class="btn btn-gold btn-sm">Confirm Completed</button>
+                        </form>
+                      {% elif r.status == 'Accepted' %}
+                        <span style="font-size:0.8rem;color:var(--ink-faint);">Waiting for owner</span>
+                      {% else %}
+                        <span style="font-size:0.8rem;color:var(--ink-faint);">—</span>
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">You have not sent any exchange requests yet.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if tab == 'profile' %}
+      <div class="panel" style="max-width:600px;">
+        <div class="panel-head"><h2>Student Profile</h2></div>
+        <form method="post" action="{{ url_for('profile') }}" class="form-stack">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="field">
+            <label for="profName">Full Name</label>
+            <input id="profName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ current_user.full_name }}">
+          </div>
+          <div class="field">
+            <label for="profEmail">Email Address</label>
+            <input id="profEmail" type="email" class="input" value="{{ current_user.email }}" disabled>
+            <span class="field-hint">Email addresses are linked to your borrowing and exchange history.</span>
+          </div>
+          <div class="field">
+            <label for="profPhone">Phone Number</label>
+            <input id="profPhone" type="tel" name="phone" class="input" maxlength="20" value="{{ current_user.phone or '' }}" placeholder="+91 98765 43210">
+          </div>
+          <div>
+            <button type="submit" class="btn btn-primary">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

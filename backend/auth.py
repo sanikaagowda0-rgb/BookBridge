@@ -1,11 +1,14 @@
-"""Password hashing, CSRF helpers, and Student/Librarian access decorators."""
+"""Password hashing, CSRF protection, and role-based access helpers."""
 
 import hashlib
 import hmac
 import secrets
 from functools import wraps
 
-from flask import flash, g, redirect, request, session, url_for
+try:
+    from flask import abort, flash, g, redirect, request, session, url_for
+except ImportError:
+    abort = flash = g = redirect = request = session = url_for = None
 
 
 def hash_password(password: str) -> str:
@@ -51,25 +54,24 @@ def verify_csrf_token() -> bool:
     return bool(expected and sent and secrets.compare_digest(sent, expected))
 
 
-def student_required(view):
+def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if not getattr(g, "student", None):
-            flash("Please sign in with your student account to continue.", "warning")
-            return redirect(url_for("student_login", next=request.path))
+        if not getattr(g, "user", None):
+            flash("Please sign in to access this page.", "warning")
+            return redirect(url_for("login", next=request.path))
         return view(*args, **kwargs)
     return wrapped
 
 
-def librarian_required(view):
+def admin_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if not getattr(g, "librarian", None):
-            flash("Please sign in with your librarian account.", "warning")
-            return redirect(url_for("librarian_login", next=request.path))
+        user = getattr(g, "user", None)
+        if not user:
+            flash("Please sign in with an administrator account.", "warning")
+            return redirect(url_for("login", next=request.path))
+        if user["role"] != "admin":
+            abort(403)
         return view(*args, **kwargs)
     return wrapped
-
-
-# Backwards-compatible alias
-admin_required = librarian_required

@@ -1,17 +1,24 @@
-"""SQLite database schema, physical inventory helpers, and CSE catalog seeding.
+"""SQLite database schema, non-destructive CSE migration, and catalog seeding.
 
-Tables:
-    - Students          (registered student accounts)
-    - Books             (catalog + physical copy counts & shelf location)
-    - BorrowRequests    (10-step online request -> physical handover -> return lifecycle)
-    - Librarians        (separate secure librarian accounts)
-    - BookTransactions  (audit ledger of physical requests, approvals, handovers, returns)
-    - LibrarySettings   (editable college library collection/return instructions & hours)
+Preserves all existing user accounts, legacy tables, and borrowing history while
+focusing the active BookBridge catalogue and community exchange exclusively on
+Computer Science and Engineering (CSE) textbooks.
+
+Active tables:
+    - Users (user_id, full_name, email, username, phone, password_hash, role, created_at)
+    - Books (supports Available, Partially Available, Borrowed, Unavailable)
+    - Borrowings (supports Pending, Approved, Issued, Returned, Rejected)
+    - Exchange_Listings (CSE textbooks only)
+    - Exchange_Requests (dual-confirmation peer exchange workflow)
+    - Contact_Messages
+
+Archived (non-destructive) tables created when migrating out general reading items:
+    - Legacy_Books_Archive
+    - Legacy_Exchange_Archive
 
 Usage:
-    python -m backend.database                      # Create/migrate tables and seed if empty
-    python -m backend.database --reset              # Rebuild database cleanly
-    python -m backend.database --create-librarian   # Create/update librarian account
+    python -m backend.database                  # Migrate non-destructively & seed CSE catalog
+    python -m backend.database --create-admin   # Create or promote a librarian/admin account
 """
 
 import argparse
@@ -40,14 +47,14 @@ def _hash_password(password: str) -> str:
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS Students (
-    student_id INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS Users (
+    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
     full_name TEXT NOT NULL,
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    usn TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    department TEXT NOT NULL DEFAULT 'CSE',
-    semester TEXT NOT NULL DEFAULT 'N/A',
+    username TEXT UNIQUE COLLATE NOCASE,
+    phone TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL DEFAULT '!CLAIM_REQUIRED',
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -57,204 +64,179 @@ CREATE TABLE IF NOT EXISTS Books (
     author TEXT NOT NULL,
     category TEXT NOT NULL,
     description TEXT NOT NULL,
-    publisher TEXT NOT NULL DEFAULT 'Academic Press',
+    publisher TEXT DEFAULT '',
     publication_year INTEGER,
     isbn TEXT,
     cover_image TEXT DEFAULT '',
-    total_copies INTEGER NOT NULL DEFAULT 3 CHECK (total_copies >= 0),
-    available_copies INTEGER NOT NULL DEFAULT 3 CHECK (available_copies >= 0),
+    total_copies INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 0),
+    available_copies INTEGER NOT NULL DEFAULT 1 CHECK (available_copies >= 0),
     reserved_copies INTEGER NOT NULL DEFAULT 0 CHECK (reserved_copies >= 0),
     borrowed_copies INTEGER NOT NULL DEFAULT 0 CHECK (borrowed_copies >= 0),
-    shelf_location TEXT NOT NULL DEFAULT 'CSE-A1',
+    shelf_location TEXT NOT NULL DEFAULT 'CSE-01',
     availability_status TEXT NOT NULL DEFAULT 'Available'
-        CHECK (availability_status IN ('Available', 'Borrowed', 'Unavailable')),
+        CHECK (availability_status IN ('Available', 'Partially Available', 'Borrowed', 'Unavailable')),
     is_featured INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    CHECK (available_copies + reserved_copies + borrowed_copies <= total_copies)
-);
-
-CREATE TABLE IF NOT EXISTS Librarians (
-    librarian_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    full_name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    staff_id TEXT NOT NULL DEFAULT 'LIB-01',
-    password_hash TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS BorrowRequests (
-    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS Borrowings (
+    borrowing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
     book_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    student_name TEXT NOT NULL,
-    student_email TEXT NOT NULL COLLATE NOCASE,
-    usn TEXT NOT NULL,
     request_date TEXT NOT NULL,
-    approved_date TEXT,
     borrow_date TEXT,
     due_date TEXT,
     return_date TEXT,
     status TEXT NOT NULL DEFAULT 'Pending'
-        CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Borrowed', 'Returned', 'Overdue')),
+        CHECK (status IN ('Pending', 'Approved', 'Issued', 'Borrowed', 'Returned', 'Rejected')),
     notes TEXT DEFAULT '',
-    librarian_notes TEXT DEFAULT '',
-    FOREIGN KEY (book_id) REFERENCES Books(book_id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES Students(student_id) ON DELETE CASCADE
+    admin_notes TEXT DEFAULT '',
+    FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES Books(book_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS BookTransactions (
-    transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    request_id INTEGER,
-    book_id INTEGER NOT NULL,
-    student_id INTEGER,
-    librarian_id INTEGER,
-    action_type TEXT NOT NULL
-        CHECK (action_type IN (
-            'Requested',
-            'Approved',
-            'Rejected',
-            'Handed Over',
-            'Returned',
-            'Marked Overdue',
-            'Inventory Updated'
-        )),
-    borrow_date TEXT,
-    due_date TEXT,
-    return_date TEXT,
-    notes TEXT DEFAULT '',
+CREATE TABLE IF NOT EXISTS Exchange_Listings (
+    listing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT NOT NULL,
+    condition TEXT NOT NULL CHECK (condition IN ('Like New', 'Good', 'Acceptable')),
+    preferred_exchange TEXT DEFAULT '',
+    image TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Available'
+        CHECK (status IN ('Available', 'Pending', 'Exchanged', 'Removed')),
+    is_reported INTEGER NOT NULL DEFAULT 0,
+    report_reason TEXT DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    FOREIGN KEY (request_id) REFERENCES BorrowRequests(request_id) ON DELETE SET NULL,
-    FOREIGN KEY (book_id) REFERENCES Books(book_id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES Students(student_id) ON DELETE SET NULL,
-    FOREIGN KEY (librarian_id) REFERENCES Librarians(librarian_id) ON DELETE SET NULL
+    FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS LibrarySettings (
-    setting_id INTEGER PRIMARY KEY CHECK (setting_id = 1),
-    banner_text TEXT NOT NULL,
-    opening_hours TEXT NOT NULL,
-    counter_location TEXT NOT NULL,
-    collection_instructions TEXT NOT NULL,
-    return_instructions TEXT NOT NULL,
-    contact_email TEXT NOT NULL,
-    loan_duration_days INTEGER NOT NULL DEFAULT 14 CHECK (loan_duration_days BETWEEN 1 AND 90),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+CREATE TABLE IF NOT EXISTS Exchange_Requests (
+    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL,
+    requester_id INTEGER NOT NULL,
+    offered_book_id INTEGER,
+    message TEXT DEFAULT '',
+    request_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'Pending'
+        CHECK (status IN ('Pending', 'Accepted', 'Rejected', 'Completed')),
+    owner_confirmed INTEGER NOT NULL DEFAULT 0,
+    requester_confirmed INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (listing_id) REFERENCES Exchange_Listings(listing_id) ON DELETE CASCADE,
+    FOREIGN KEY (requester_id) REFERENCES Users(user_id) ON DELETE CASCADE,
+    FOREIGN KEY (offered_book_id) REFERENCES Exchange_Listings(listing_id) ON DELETE SET NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_books_category ON Books(category);
-CREATE INDEX IF NOT EXISTS idx_books_status ON Books(availability_status);
-CREATE INDEX IF NOT EXISTS idx_requests_email ON BorrowRequests(student_email);
-CREATE INDEX IF NOT EXISTS idx_requests_student ON BorrowRequests(student_id);
-CREATE INDEX IF NOT EXISTS idx_requests_book ON BorrowRequests(book_id);
-CREATE INDEX IF NOT EXISTS idx_requests_status ON BorrowRequests(status);
-CREATE INDEX IF NOT EXISTS idx_tx_book ON BookTransactions(book_id);
-CREATE INDEX IF NOT EXISTS idx_tx_student ON BookTransactions(student_id);
-CREATE INDEX IF NOT EXISTS idx_tx_created ON BookTransactions(created_at);
+CREATE TABLE IF NOT EXISTS Contact_Messages (
+    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_cat ON Books(category);
+CREATE INDEX IF NOT EXISTS idx_books_avail ON Books(availability_status);
+CREATE INDEX IF NOT EXISTS idx_borrowings_user ON Borrowings(user_id);
+CREATE INDEX IF NOT EXISTS idx_borrowings_book ON Borrowings(book_id);
+CREATE INDEX IF NOT EXISTS idx_borrowings_status ON Borrowings(status);
+CREATE INDEX IF NOT EXISTS idx_listings_user ON Exchange_Listings(user_id);
+CREATE INDEX IF NOT EXISTS idx_listings_status ON Exchange_Listings(status);
+CREATE INDEX IF NOT EXISTS idx_exreq_listing ON Exchange_Requests(listing_id);
+CREATE INDEX IF NOT EXISTS idx_exreq_requester ON Exchange_Requests(requester_id);
 """
 
+# General reading titles to archive out of the exclusive CSE catalogue (never destroyed)
+NON_CSE_CATEGORIES = {
+    "Biography", "Self-Help", "Fiction", "Business",
+    "Science", "History", "Literature", "Mystery", "Education",
+}
 
-# (title, author, category, description, publisher, year, isbn, cover_image, total_copies, shelf_location, is_featured)
-SEED_BOOKS = [
-    # --- Programming ---
-    ("Let Us C", "Yashavant Kanetkar", "C Programming",
-     "Clear, beginner-friendly introduction to C covering data types, control flow, functions, pointers, arrays, structures, and file handling with worked examples.",
-     "BPB Publications", 2022, "978-9355512901", "", 4, "CSE-PRG-101", 0),
-    ("The C Programming Language", "Brian Kernighan and Dennis Ritchie", "C Programming",
-     "The classic concise reference written by the creators of C, covering language syntax, pointers, memory management, and the standard library.",
-     "Prentice Hall", 1988, "978-0131103627", "", 3, "CSE-PRG-102", 0),
-    ("Python Crash Course", "Eric Matthes", "Python Programming",
-     "A fast-paced, hands-on introduction to Python programming featuring practical exercises, object-oriented fundamentals, data visualization, and web app basics.",
-     "No Starch Press", 2023, "978-1718502703", "static/images/cover_python_blue.jpg", 5, "CSE-PRG-105", 1),
-    ("Head First Java", "Kathy Sierra and Bert Bates", "Java Programming",
-     "An engaging visual guide to Java and object-oriented design covering classes, collections, generics, exception handling, and multithreading.",
-     "O'Reilly Media", 2022, "978-1491910771", "", 3, "CSE-PRG-108", 0),
-    ("Java: The Complete Reference", "Herbert Schildt", "Java Programming",
-     "Comprehensive desktop reference for Java covering core language syntax, lambdas, modules, streams, concurrency, and standard APIs.",
-     "McGraw Hill", 2022, "978-1260463415", "", 4, "CSE-PRG-109", 0),
-    ("Eloquent JavaScript", "Marijn Haverbeke", "Web Development",
-     "A modern deep dive into writing clear JavaScript covering higher-order functions, asynchronous programming, DOM manipulation, and Node basics.",
-     "No Starch Press", 2024, "978-1718504103", "", 3, "CSE-WEB-501", 0),
+LEGACY_TO_CSE_CATEGORY = {
+    "C Programming": "Programming Languages",
+    "Python Programming": "Programming Languages",
+    "Java Programming": "Programming Languages",
+    "Data Structures and Algorithms": "Data Structures and Algorithms",
+    "Database Management Systems": "Database Management Systems",
+    "Operating Systems": "Operating Systems",
+    "Computer Networks": "Computer Networks",
+    "Computer Organization and Architecture": "Computer Organization and Architecture",
+    "Software Engineering": "Software Engineering",
+    "Web Development": "Web Development",
+    "Artificial Intelligence and Machine Learning": "Artificial Intelligence",
+    "Interview and Placement Preparation": "Data Structures and Algorithms",
+}
 
-    # --- Data Structures and Algorithms ---
-    ("Data Structures Using C", "Reema Thareja", "Data Structures and Algorithms",
-     "Academic textbook tailored for engineering students explaining arrays, linked lists, stacks, queues, trees, graphs, sorting, and searching using C.",
-     "Oxford University Press", 2014, "978-0198099307", "", 5, "CSE-DSA-201", 0),
-    ("Introduction to Algorithms", "Thomas H. Cormen", "Data Structures and Algorithms",
-     "Authoritative textbook (CLRS) providing rigorous analysis of sorting, dynamic programming, greedy methods, graph algorithms, and NP-completeness.",
-     "MIT Press", 2022, "978-0262046305", "static/images/cover_dsa_navy.jpg", 4, "CSE-DSA-202", 1),
-    ("Data Structures and Algorithms Made Easy", "Narasimha Karumanchi", "Data Structures and Algorithms",
-     "Problem-solving handbook with step-by-step solutions and complexity analyses for coding exams, lab vivas, and technical interviews.",
-     "CareerMonk", 2016, "978-8193245279", "", 3, "CSE-DSA-204", 0),
-    ("Grokking Algorithms", "Aditya Bhargava", "Data Structures and Algorithms",
-     "Fully illustrated, approachable guide explaining binary search, recursion, hash tables, breadth-first search, Dijkstra's algorithm, and dynamic programming.",
-     "Manning Publications", 2024, "978-1633438538", "", 2, "CSE-DSA-206", 1),
+# Title-specific overrides for accurate CSE categorization
+TITLE_CATEGORY_OVERRIDES = {
+    "hands-on machine learning": "Machine Learning",
+    "artificial intelligence: a modern approach": "Artificial Intelligence",
+    "discrete mathematics and its applications": "Computer Science Mathematics",
+    "introduction to the theory of computation": "Computer Science Mathematics",
+    "computer science distilled": "Computer Science Mathematics",
+    "the complete software developer's career guide": "Software Engineering",
+    "eloquent javascript": "Web Development",
+}
 
-    # --- Database Management Systems ---
-    ("Database System Concepts", "Silberschatz", "Database Management Systems",
-     "Foundational DBMS textbook covering relational algebra, SQL, ER modeling, normalization, indexing, transaction processing, and concurrency control.",
-     "McGraw Hill", 2019, "978-0078022159", "static/images/cover_dbms_clean.jpg", 4, "CSE-DBM-301", 1),
-    ("Fundamentals of Database Systems", "Elmasri and Navathe", "Database Management Systems",
-     "Thorough academic treatment of database design, relational theory, query optimization, recovery techniques, and distributed databases.",
-     "Pearson", 2016, "978-0133970777", "", 3, "CSE-DBM-302", 0),
-    ("Learning SQL", "Alan Beaulieu", "Database Management Systems",
-     "Practical guide to writing SQL queries, joins, subqueries, grouping, indexes, and analytical window functions across real-world schemas.",
-     "O'Reilly Media", 2020, "978-1492057611", "", 3, "CSE-DBM-304", 0),
-    ("MongoDB: The Definitive Guide", "Shannon Bradshaw", "Database Management Systems",
-     "Hands-on guide to document databases covering schema design, aggregation pipelines, indexing, replication, and sharding with MongoDB.",
-     "O'Reilly Media", 2019, "978-1491954461", "", 2, "CSE-DBM-305", 0),
+# 8 featured core CSE textbooks for the homepage
+FEATURED_CSE_TITLES = {
+    "let us c",
+    "introduction to algorithms",
+    "operating system concepts",
+    "database system concepts",
+    "computer networking: a top-down approach",
+    "software engineering",
+    "artificial intelligence: a modern approach",
+    "computer organization and design",
+}
 
-    # --- Core Computer Science ---
-    ("Operating System Concepts", "Silberschatz", "Operating Systems",
-     "Essential OS text explaining processes, threads, CPU scheduling, deadlocks, memory management, virtual memory, file systems, and security.",
-     "Wiley", 2018, "978-1119320913", "", 4, "CSE-OS-401", 1),
-    ("Computer Organization and Design", "Patterson and Hennessy", "Computer Organization and Architecture",
-     "Explores the hardware-software interface, instruction sets, arithmetic logic, pipelining, cache hierarchies, and multicore processors.",
-     "Morgan Kaufmann", 2020, "978-0128201091", "", 3, "CSE-COA-403", 0),
-    ("Computer Networks", "Andrew S. Tanenbaum", "Computer Networks",
-     "Comprehensive guide to physical, data link, network, transport, and application layers including TCP/IP, routing protocols, and network security.",
-     "Pearson", 2021, "978-0136764052", "static/images/cover_networks_sky.jpg", 4, "CSE-NET-405", 1),
-    ("Software Engineering", "Ian Sommerville", "Software Engineering",
-     "Covers agile methodologies, requirements engineering, system modeling, architecture, software testing, reliability, and project management.",
-     "Pearson", 2015, "978-0133943030", "", 3, "CSE-SE-407", 0),
-    ("Discrete Mathematics and Its Applications", "Kenneth Rosen", "Data Structures and Algorithms",
-     "Core mathematical foundations for computer science including logic, proofs, sets, relations, combinatorics, graph theory, and Boolean algebra.",
-     "McGraw Hill", 2018, "978-1259676512", "", 3, "CSE-DSA-208", 0),
-    ("Introduction to the Theory of Computation", "Michael Sipser", "Software Engineering",
-     "Lucid exploration of finite automata, regular languages, context-free grammars, Turing machines, decidability, and complexity classes.",
-     "Cengage Learning", 2012, "978-1133187790", "", 2, "CSE-SE-409", 0),
-
-    # --- Web Development ---
-    ("HTML and CSS", "Jon Duckett", "Web Development",
-     "Visual beginner's guide to semantic HTML markup, page layout, typography, colors, forms, and responsive styling with CSS.",
-     "Wiley", 2011, "978-1118008188", "", 4, "CSE-WEB-502", 0),
-    ("JavaScript and JQuery", "Jon Duckett", "Web Development",
-     "Clear visual walkthrough of client-side scripting, DOM events, form validation, asynchronous requests, and interactive UI patterns.",
-     "Wiley", 2014, "978-1118531648", "", 2, "CSE-WEB-503", 0),
-    ("Learning Web Design", "Jennifer Robbins", "Web Development",
-     "Step-by-step primer covering how the web works, HTML5, CSS Flexbox and Grid, responsive images, accessibility, and introductory JavaScript.",
-     "O'Reilly Media", 2018, "978-1491960202", "", 3, "CSE-WEB-504", 0),
-
-    # --- Artificial Intelligence and Machine Learning ---
-    ("Hands-On Machine Learning", "Aurélien Géron", "Artificial Intelligence and Machine Learning",
-     "Practical guide to building intelligent systems using scikit-learn, Keras, and neural networks with end-to-end Python workflows.",
-     "O'Reilly Media", 2022, "978-1098125974", "", 3, "CSE-AIML-601", 1),
-    ("Artificial Intelligence: A Modern Approach", "Stuart Russell and Peter Norvig", "Artificial Intelligence and Machine Learning",
-     "Standard university textbook covering search strategies, knowledge representation, probabilistic reasoning, machine learning, and NLP.",
-     "Pearson", 2020, "978-0134610993", "", 2, "CSE-AIML-602", 0),
-
-    # --- Interview and Placement Preparation ---
-    ("Cracking the Coding Interview", "Gayle Laakmann McDowell", "Interview and Placement Preparation",
-     "189 programming questions with detailed hints and optimal solutions covering arrays, trees, recursion, system design, and behavioral prep.",
-     "CareerCup", 2015, "978-0984782857", "", 5, "CSE-PLC-701", 1),
-    ("Elements of Programming Interviews", "Adnan Aziz", "Interview and Placement Preparation",
-     "Focused collection of over 250 algorithmic interview problems with careful proofs, complexity analysis, and practical coding patterns.",
-     "EPI Publishing", 2018, "978-1979973359", "", 2, "CSE-PLC-702", 0),
-    ("Computer Science Distilled", "Wladston Ferreira Filho", "Interview and Placement Preparation",
-     "Concise visual refresher of essential discrete math, data structures, algorithms, databases, and computer architecture for quick revision.",
-     "Code Energy", 2017, "978-0997316025", "", 3, "CSE-PLC-703", 0),
-    ("The Complete Software Developer's Career Guide", "John Sonmez", "Interview and Placement Preparation",
-     "Practical advice on mastering technical interviews, building a portfolio, negotiating offers, learning new stacks, and growing as an engineer.",
-     "Simple Programmer", 2017, "978-0999081419", "", 2, "CSE-PLC-704", 0),
+# Additional CSE textbooks to add without inventing ISBNs or publication details
+ADDITIONAL_CSE_BOOKS = [
+    ("Programming in ANSI C", "E. Balagurusamy", "Programming Languages",
+     "A widely adopted undergraduate textbook covering ANSI C fundamentals, control structures, arrays, pointers, structures, and file handling with clear examples and exercises.",
+     "", 4, 0),
+    ("Computer Networking: A Top-Down Approach", "James Kurose and Keith Ross", "Computer Networks",
+     "A comprehensive computer networking textbook examining application, transport, network, and link layers with protocol walkthroughs and practical lab perspectives.",
+     "static/images/cover_networks_sky.jpg", 4, 1),
+    ("Cryptography and Network Security", "William Stallings", "Cybersecurity",
+     "Core textbook covering symmetric and public-key cryptography, cryptographic hash functions, authentication, TLS, and network security principles for CSE students.",
+     "", 3, 0),
+    ("Computer Security: Principles and Practice", "William Stallings and Lawrie Brown", "Cybersecurity",
+     "Structured guide to system security, access control, malware defenses, software vulnerabilities, and security management practices.",
+     "", 3, 0),
+    ("Hacking: The Art of Exploitation", "Jon Erickson", "Cybersecurity",
+     "Hands-on technical exploration of low-level programming, memory errors, shellcode, and network exploitation techniques from a security engineering perspective.",
+     "", 2, 0),
+    ("Cloud Computing: Concepts, Technology & Architecture", "Thomas Erl", "Cloud Computing",
+     "Foundational introduction to cloud service models, virtualization, multi-tenancy, distributed scalability, and cloud architecture patterns.",
+     "", 3, 0),
+    ("Designing Data-Intensive Applications", "Martin Kleppmann", "Cloud Computing",
+     "In-depth technical study of reliability, replication, partitioning, consensus, and distributed data systems used in modern cloud platforms.",
+     "", 3, 0),
+    ("Building Microservices", "Sam Newman", "Cloud Computing",
+     "Practical architectural guide to decomposing systems, inter-service communication, deployment pipelines, and cloud-native operational resilience.",
+     "", 2, 0),
+    ("Concrete Mathematics", "Ronald Graham, Donald Knuth, and Oren Patashnik", "Computer Science Mathematics",
+     "Classic foundation for computer science combining continuous and discrete mathematics: recurrences, sums, number theory, and generating functions.",
+     "", 2, 0),
+    ("Deep Learning", "Ian Goodfellow, Yoshua Bengio, and Aaron Courville", "Machine Learning",
+     "Rigorous reference covering linear algebra, probability, feedforward networks, convolutional models, sequence modeling, and optimization.",
+     "", 3, 0),
+    ("Pattern Recognition and Machine Learning", "Christopher M. Bishop", "Machine Learning",
+     "Graduate-level textbook developing probabilistic foundations for regression, classification, neural networks, kernel methods, and graphical models.",
+     "", 2, 0),
+    ("Artificial Intelligence: A Guide to Intelligent Systems", "Michael Negnevitsky", "Artificial Intelligence",
+     "Accessible textbook introducing rule-based expert systems, fuzzy logic, neural networks, evolutionary computation, and hybrid intelligent systems.",
+     "", 2, 0),
+    ("Clean Code", "Robert C. Martin", "Software Engineering",
+     "Practical guide to writing readable, maintainable, well-tested software through disciplined naming, small functions, and thoughtful refactoring.",
+     "", 3, 0),
+    ("Modern Operating Systems", "Andrew S. Tanenbaum", "Operating Systems",
+     "Detailed examination of processes, threads, memory management, file systems, I/O, virtualization, and distributed operating systems.",
+     "", 3, 0),
 ]
 
 
@@ -267,249 +249,379 @@ def get_connection() -> sqlite3.Connection:
 
 
 def compute_availability_status(available_copies: int, total_copies: int, reserved_copies: int = 0, borrowed_copies: int = 0) -> str:
-    if available_copies > 0:
+    """Compute exact physical availability status from live copy counts."""
+    avail = int(available_copies)
+    total = int(total_copies)
+    active = int(reserved_copies) + int(borrowed_copies)
+    if total <= 0:
+        return "Unavailable"
+    if avail >= total:
         return "Available"
-    if total_copies > 0 and (reserved_copies + borrowed_copies) > 0:
+    if avail > 0:
+        return "Partially Available"
+    if active > 0:
         return "Borrowed"
     return "Unavailable"
 
 
-def get_library_settings(conn: sqlite3.Connection) -> dict:
-    row = conn.execute("SELECT * FROM LibrarySettings WHERE setting_id = 1").fetchone()
-    if row:
-        return dict(row)
-    return dict(Config.DEFAULT_LIBRARY_INFO)
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
 
 
-def refresh_overdue_statuses(conn: sqlite3.Connection) -> int:
-    """Automatically mark any Borrowed record past due_date as Overdue and log it."""
-    today_iso = datetime.now().strftime("%Y-%m-%d")
-    overdue_rows = conn.execute(
-        """
-        SELECT request_id, book_id, student_id, borrow_date, due_date
-        FROM BorrowRequests
-        WHERE status = 'Borrowed' AND due_date IS NOT NULL AND due_date < ?
-        """,
-        (today_iso,),
-    ).fetchall()
-    if not overdue_rows:
-        return 0
-    for row in overdue_rows:
+def _table_cols(conn: sqlite3.Connection, name: str) -> set[str]:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({name})").fetchall()}
+
+
+def _ensure_users_username_column(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "Users"):
+        cols = _table_cols(conn, "Users")
+        if "username" not in cols:
+            conn.execute("ALTER TABLE Users ADD COLUMN username TEXT COLLATE NOCASE")
         conn.execute(
-            "UPDATE BorrowRequests SET status = 'Overdue' WHERE request_id = ?",
-            (row["request_id"],),
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON Users(username) WHERE username IS NOT NULL AND username != ''"
+        )
+
+
+def _rebuild_books_table_if_needed(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='Books'"
+    ).fetchone()
+    if row and "Partially Available" in (row[0] or ""):
+        return
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            CREATE TABLE Books_new (
+                book_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                category TEXT NOT NULL,
+                description TEXT NOT NULL,
+                publisher TEXT DEFAULT '',
+                publication_year INTEGER,
+                isbn TEXT,
+                cover_image TEXT DEFAULT '',
+                total_copies INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 0),
+                available_copies INTEGER NOT NULL DEFAULT 1 CHECK (available_copies >= 0),
+                reserved_copies INTEGER NOT NULL DEFAULT 0 CHECK (reserved_copies >= 0),
+                borrowed_copies INTEGER NOT NULL DEFAULT 0 CHECK (borrowed_copies >= 0),
+                shelf_location TEXT NOT NULL DEFAULT 'CSE-01',
+                availability_status TEXT NOT NULL DEFAULT 'Available'
+                    CHECK (availability_status IN ('Available', 'Partially Available', 'Borrowed', 'Unavailable')),
+                is_featured INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+        cols = _table_cols(conn, "Books")
+        copy_cols = [
+            "book_id", "title", "author", "category", "description", "publisher",
+            "publication_year", "isbn", "cover_image", "total_copies", "available_copies",
+            "reserved_copies", "borrowed_copies", "shelf_location", "availability_status",
+            "is_featured", "created_at",
+        ]
+        present = [c for c in copy_cols if c in cols]
+        col_list = ", ".join(present)
+        conn.execute(f"INSERT INTO Books_new ({col_list}) SELECT {col_list} FROM Books")
+        conn.execute("DROP TABLE Books")
+        conn.execute("ALTER TABLE Books_new RENAME TO Books")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_cat ON Books(category)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_avail ON Books(availability_status)")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _rebuild_borrowings_table_if_needed(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='Borrowings'"
+    ).fetchone()
+    if row and "'Issued'" in (row[0] or ""):
+        conn.execute("UPDATE Borrowings SET status = 'Issued' WHERE status = 'Borrowed'")
+        return
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            CREATE TABLE Borrowings_new (
+                borrowing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                book_id INTEGER NOT NULL,
+                request_date TEXT NOT NULL,
+                borrow_date TEXT,
+                due_date TEXT,
+                return_date TEXT,
+                status TEXT NOT NULL DEFAULT 'Pending'
+                    CHECK (status IN ('Pending', 'Approved', 'Issued', 'Borrowed', 'Returned', 'Rejected')),
+                notes TEXT DEFAULT '',
+                admin_notes TEXT DEFAULT '',
+                FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (book_id) REFERENCES Books(book_id) ON DELETE CASCADE
+            )
+            """
         )
         conn.execute(
             """
-            INSERT INTO BookTransactions (
-                request_id, book_id, student_id, librarian_id, action_type,
-                borrow_date, due_date, return_date, notes
-            ) VALUES (?, ?, ?, NULL, 'Marked Overdue', ?, ?, NULL, ?)
-            """,
-            (
-                row["request_id"],
-                row["book_id"],
-                row["student_id"],
-                row["borrow_date"],
-                row["due_date"],
-                f"Automatically flagged overdue on {today_iso} (due {row['due_date']}).",
-            ),
+            INSERT INTO Borrowings_new (
+                borrowing_id, user_id, book_id, request_date, borrow_date,
+                due_date, return_date, status, notes, admin_notes
+            )
+            SELECT borrowing_id, user_id, book_id, request_date, borrow_date,
+                   due_date, return_date,
+                   CASE WHEN status = 'Borrowed' THEN 'Issued' ELSE status END,
+                   notes, admin_notes
+            FROM Borrowings
+            """
         )
-    return len(overdue_rows)
+        conn.execute("DROP TABLE Borrowings")
+        conn.execute("ALTER TABLE Borrowings_new RENAME TO Borrowings")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_borrowings_user ON Borrowings(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_borrowings_book ON Borrowings(book_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_borrowings_status ON Borrowings(status)")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
 
 
-def _needs_v2_migration(conn: sqlite3.Connection) -> bool:
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    required = {"Students", "Books", "BorrowRequests", "Librarians", "BookTransactions", "LibrarySettings"}
-    if not required.issubset(tables):
-        return bool(tables - {"sqlite_sequence"})
-    book_cols = {r[1] for r in conn.execute("PRAGMA table_info(Books)").fetchall()}
-    if "available_copies" not in book_cols or "shelf_location" not in book_cols:
-        return True
-    return False
-
-
-def _ensure_settings(conn: sqlite3.Connection) -> None:
-    d = Config.DEFAULT_LIBRARY_INFO
+def _migrate_to_cse_catalog(conn: sqlite3.Connection) -> None:
+    """Archive non-CSE general books, normalize categories to 13 CSE genres, and seed missing textbooks."""
     conn.execute(
         """
-        INSERT OR IGNORE INTO LibrarySettings (
-            setting_id, banner_text, opening_hours, counter_location,
-            collection_instructions, return_instructions, contact_email, loan_duration_days
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            d["banner_text"],
-            d["opening_hours"],
-            d["counter_location"],
-            d["collection_instructions"],
-            d["return_instructions"],
-            d["contact_email"],
-            d["loan_duration_days"],
-        ),
+        CREATE TABLE IF NOT EXISTS Legacy_Books_Archive (
+            book_id INTEGER PRIMARY KEY,
+            title TEXT,
+            author TEXT,
+            category TEXT,
+            description TEXT,
+            publisher TEXT,
+            publication_year INTEGER,
+            isbn TEXT,
+            cover_image TEXT,
+            total_copies INTEGER,
+            available_copies INTEGER,
+            archived_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
     )
 
+    # Archive & remove non-CSE general reading books (only if they have zero active borrowings)
+    placeholders = ",".join("?" for _ in NON_CSE_CATEGORIES)
+    non_cse_rows = conn.execute(
+        f"SELECT * FROM Books WHERE category IN ({placeholders})",
+        tuple(NON_CSE_CATEGORIES),
+    ).fetchall()
+    for row in non_cse_rows:
+        has_loan = conn.execute(
+            "SELECT 1 FROM Borrowings WHERE book_id = ? LIMIT 1", (row["book_id"],)
+        ).fetchone()
+        if not has_loan:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO Legacy_Books_Archive (
+                    book_id, title, author, category, description, publisher,
+                    publication_year, isbn, cover_image, total_copies, available_copies
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["book_id"], row["title"], row["author"], row["category"],
+                    row["description"], row["publisher"], row["publication_year"],
+                    row["isbn"], row["cover_image"], row["total_copies"], row["available_copies"],
+                ),
+            )
+            conn.execute("DELETE FROM Books WHERE book_id = ?", (row["book_id"],))
 
-def init_database(reset: bool = False) -> None:
-    if reset and os.path.exists(Config.DATABASE_PATH):
-        os.remove(Config.DATABASE_PATH)
+    # Re-categorize remaining CSE books cleanly into the 13 CSE categories
+    existing_books = conn.execute("SELECT book_id, title, category FROM Books").fetchall()
+    for bk in existing_books:
+        t_low = (bk["title"] or "").strip().lower()
+        new_cat = TITLE_CATEGORY_OVERRIDES.get(t_low) or LEGACY_TO_CSE_CATEGORY.get(bk["category"], bk["category"])
+        if new_cat != bk["category"] and new_cat in Config.CATEGORIES:
+            conn.execute("UPDATE Books SET category = ? WHERE book_id = ?", (new_cat, bk["book_id"]))
 
-    if not reset and os.path.exists(Config.DATABASE_PATH):
-        chk = get_connection()
-        try:
-            if _needs_v2_migration(chk):
-                chk.close()
-                os.remove(Config.DATABASE_PATH)
-            else:
-                chk.close()
-        except sqlite3.Error:
-            chk.close()
-            os.remove(Config.DATABASE_PATH)
+    # Seed additional CSE textbooks (no invented ISBNs, publishers, or years)
+    for (title, author, cat, desc, cover, copies, _feat) in ADDITIONAL_CSE_BOOKS:
+        found = conn.execute("SELECT book_id, cover_image FROM Books WHERE LOWER(title) = LOWER(?)", (title,)).fetchone()
+        if found:
+            if cover and not found["cover_image"]:
+                conn.execute("UPDATE Books SET cover_image = ? WHERE book_id = ?", (cover, found["book_id"]))
+        else:
+            conn.execute(
+                """
+                INSERT INTO Books (
+                    title, author, category, description, publisher, publication_year, isbn,
+                    cover_image, total_copies, available_copies, reserved_copies, borrowed_copies,
+                    shelf_location, availability_status, is_featured
+                ) VALUES (?, ?, ?, ?, '', NULL, NULL, ?, ?, ?, 0, 0, ?, 'Available', 0)
+                """,
+                (title, author, cat, desc, cover, copies, copies, f"CSE-{cat[:3].upper()}"),
+            )
 
+    # Set clean featured flags for the 8 core CSE textbooks
+    conn.execute("UPDATE Books SET is_featured = 0")
+    for title in FEATURED_CSE_TITLES:
+        conn.execute("UPDATE Books SET is_featured = 1 WHERE LOWER(title) = ?", (title,))
+
+    # Recompute exact availability_status for every book from real copy counts
+    for bk in conn.execute(
+        "SELECT book_id, available_copies, total_copies, reserved_copies, borrowed_copies FROM Books"
+    ).fetchall():
+        st = compute_availability_status(
+            bk["available_copies"], bk["total_copies"], bk["reserved_copies"], bk["borrowed_copies"]
+        )
+        conn.execute("UPDATE Books SET availability_status = ? WHERE book_id = ?", (st, bk["book_id"]))
+
+
+def _migrate_cse_exchange_listings(conn: sqlite3.Connection) -> None:
+    """Archive non-CSE sample exchange listings and ensure CSE student exchange samples exist."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Legacy_Exchange_Archive (
+            listing_id INTEGER PRIMARY KEY,
+            user_id INTEGER,
+            title TEXT,
+            author TEXT,
+            category TEXT,
+            description TEXT,
+            condition TEXT,
+            status TEXT,
+            archived_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+
+    # Ensure two sample reader profiles exist (no hardcoded passwords)
+    conn.execute(
+        "INSERT OR IGNORE INTO Users (full_name, email, phone, password_hash, role) VALUES (?, ?, '', '!CLAIM_REQUIRED', 'user')",
+        ("Ananya Rao", "ananya.rao@cse.edu"),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO Users (full_name, email, phone, password_hash, role) VALUES (?, ?, '', '!CLAIM_REQUIRED', 'user')",
+        ("Karthik Menon", "karthik.menon@cse.edu"),
+    )
+
+    placeholders = ",".join("?" for _ in NON_CSE_CATEGORIES)
+    old_ex = conn.execute(
+        f"SELECT * FROM Exchange_Listings WHERE category IN ({placeholders})",
+        tuple(NON_CSE_CATEGORIES),
+    ).fetchall()
+    if old_ex:
+        for row in old_ex:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO Legacy_Exchange_Archive (
+                    listing_id, user_id, title, author, category, description, condition, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (row["listing_id"], row["user_id"], row["title"], row["author"], row["category"],
+                 row["description"], row["condition"], row["status"]),
+            )
+            conn.execute("DELETE FROM Exchange_Listings WHERE listing_id = ?", (row["listing_id"],))
+
+    # Re-categorize any remaining legacy CSE exchange categories
+    for row in conn.execute("SELECT listing_id, category FROM Exchange_Listings").fetchall():
+        mapped = LEGACY_TO_CSE_CATEGORY.get(row["category"])
+        if mapped:
+            conn.execute("UPDATE Exchange_Listings SET category = ? WHERE listing_id = ?", (mapped, row["listing_id"]))
+
+    if conn.execute("SELECT COUNT(*) FROM Exchange_Listings").fetchone()[0] == 0:
+        u1 = conn.execute("SELECT user_id FROM Users WHERE LOWER(email) = ?", ("ananya.rao@cse.edu",)).fetchone()
+        u2 = conn.execute("SELECT user_id FROM Users WHERE LOWER(email) = ?", ("karthik.menon@cse.edu",)).fetchone()
+        if u1 and u2:
+            today = datetime.now()
+            samples = [
+                (u1["user_id"], "Clean Code", "Robert C. Martin", "Software Engineering",
+                 "Clean paperback copy with light pencil notes in chapter three. Great for software design labs.",
+                 "Good", "Design Patterns or Refactoring", "", "Available"),
+                (u2["user_id"], "Python Crash Course", "Eric Matthes", "Programming Languages",
+                 "Excellent condition, read once for introductory Python coursework.",
+                 "Like New", "Automate the Boring Stuff with Python", "static/images/cover_python_blue.jpg", "Available"),
+                (u1["user_id"], "Data Structures Using C", "Reema Thareja", "Data Structures and Algorithms",
+                 "Well-maintained textbook covering stacks, queues, trees, and graphs with C implementations.",
+                 "Good", "Grokking Algorithms", "", "Available"),
+                (u2["user_id"], "Computer Networks", "Andrew S. Tanenbaum", "Computer Networks",
+                 "Minor corner wear from carrying in a backpack, all pages crisp and unmarked.",
+                 "Acceptable", "Cryptography and Network Security", "static/images/cover_networks_sky.jpg", "Available"),
+                (u1["user_id"], "Let Us C", "Yashavant Kanetkar", "Programming Languages",
+                 "Exchanged with a classmate after first-semester C programming.",
+                 "Good", "Head First Java", "", "Exchanged"),
+                (u2["user_id"], "Head First Java", "Kathy Sierra and Bert Bates", "Programming Languages",
+                 "Exchanged through BookBridge CSE peer book sharing.",
+                 "Good", "Let Us C", "", "Exchanged"),
+            ]
+            ids = []
+            for row in samples:
+                ids.append(
+                    conn.execute(
+                        """
+                        INSERT INTO Exchange_Listings (
+                            user_id, title, author, category, description,
+                            condition, preferred_exchange, image, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        row,
+                    ).lastrowid
+                )
+            conn.execute(
+                """
+                INSERT INTO Exchange_Requests (
+                    listing_id, requester_id, offered_book_id, message,
+                    request_date, status, owner_confirmed, requester_confirmed
+                ) VALUES (?, ?, ?, ?, ?, 'Completed', 1, 1)
+                """,
+                (
+                    ids[4], u2["user_id"], ids[5],
+                    "Would love to swap Head First Java for Let Us C!",
+                    (today - timedelta(days=9)).strftime("%Y-%m-%d"),
+                ),
+            )
+
+
+def init_database() -> None:
+    """Create missing tables, upgrade schema non-destructively, and enforce CSE-only default catalogue."""
     conn = get_connection()
     try:
         conn.executescript(SCHEMA_SQL)
-        _ensure_settings(conn)
+        _ensure_users_username_column(conn)
+        _rebuild_books_table_if_needed(conn)
+        _rebuild_borrowings_table_if_needed(conn)
+        _migrate_to_cse_catalog(conn)
+        _migrate_cse_exchange_listings(conn)
 
-        book_count = conn.execute("SELECT COUNT(*) FROM Books").fetchone()[0]
-        if book_count == 0:
-            rows = [
-                (
-                    title, author, cat, desc, pub, year, isbn, cover,
-                    total_copies, total_copies, 0, 0, shelf, "Available", featured,
-                )
-                for (title, author, cat, desc, pub, year, isbn, cover, total_copies, shelf, featured) in SEED_BOOKS
-            ]
-            conn.executemany(
-                """
-                INSERT INTO Books (
-                    title, author, category, description, publisher,
-                    publication_year, isbn, cover_image,
-                    total_copies, available_copies, reserved_copies, borrowed_copies,
-                    shelf_location, availability_status, is_featured
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-
-        # Optional initial librarian configured solely via environment variable
-        env_lib_pw = os.environ.get("LIBRARIAN_INITIAL_PASSWORD") or os.environ.get("ADMIN_INITIAL_PASSWORD", "")
-        env_lib_pw = env_lib_pw.strip()
-        env_lib_email = (os.environ.get("LIBRARIAN_INITIAL_EMAIL") or os.environ.get("ADMIN_INITIAL_EMAIL", "librarian@bookbridge.edu")).strip().lower()
-        if env_lib_pw and conn.execute("SELECT COUNT(*) FROM Librarians").fetchone()[0] == 0:
+        # Optional initial librarian configured solely via environment variables
+        env_admin_pw = os.environ.get("ADMIN_INITIAL_PASSWORD", "").strip()
+        env_admin_email = os.environ.get("ADMIN_INITIAL_EMAIL", "librarian@bookbridge.edu").strip().lower()
+        env_admin_user = os.environ.get("ADMIN_INITIAL_USERNAME", "librarian").strip().lower()
+        if env_admin_pw and conn.execute("SELECT COUNT(*) FROM Users WHERE role = 'admin'").fetchone()[0] == 0:
             conn.execute(
-                "INSERT OR IGNORE INTO Librarians (full_name, email, staff_id, password_hash) VALUES (?, ?, ?, ?)",
-                ("Head Librarian", env_lib_email, "LIB-01", _hash_password(env_lib_pw)),
+                "INSERT OR IGNORE INTO Users (full_name, email, username, phone, password_hash, role) VALUES (?, ?, ?, '', ?, 'admin')",
+                ("BookBridge Librarian", env_admin_email, env_admin_user, _hash_password(env_admin_pw)),
             )
 
-        # Seed sample students, active loan, overdue loan, and pending request (no hardcoded login passwords)
-        if conn.execute("SELECT COUNT(*) FROM BorrowRequests").fetchone()[0] == 0:
-            now = datetime.now()
-            conn.execute(
-                "INSERT OR IGNORE INTO Students (full_name, email, usn, department, semester, password_hash) VALUES (?, ?, ?, ?, ?, '!CLAIM_REQUIRED')",
-                ("Ananya Rao", "ananya.rao@cse.edu", "1RV22CS014", "CSE", "4th Sem"),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO Students (full_name, email, usn, department, semester, password_hash) VALUES (?, ?, ?, ?, ?, '!CLAIM_REQUIRED')",
-                ("Karthik Menon", "karthik.menon@cse.edu", "1RV22CS048", "CSE", "6th Sem"),
-            )
-            u1 = conn.execute("SELECT student_id FROM Students WHERE email = ?", ("ananya.rao@cse.edu",)).fetchone()
-            u2 = conn.execute("SELECT student_id FROM Students WHERE email = ?", ("karthik.menon@cse.edu",)).fetchone()
-            b1 = conn.execute("SELECT book_id, total_copies FROM Books WHERE title = ?", ("Let Us C",)).fetchone()
-            b2 = conn.execute("SELECT book_id, total_copies FROM Books WHERE title = ?", ("Grokking Algorithms",)).fetchone()
-            b3 = conn.execute("SELECT book_id, total_copies FROM Books WHERE title = ?", ("Operating System Concepts",)).fetchone()
-
-            # 1) Pending request (available_copies NOT decremented yet!)
-            if u1 and b1:
-                req_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-                rid = conn.execute(
-                    """
-                    INSERT INTO BorrowRequests (
-                        book_id, student_id, student_name, student_email, usn,
-                        request_date, status, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?)
-                    """,
-                    (b1["book_id"], u1["student_id"], "Ananya Rao", "ananya.rao@cse.edu", "1RV22CS014", req_dt,
-                     "Needed for C Programming lab preparation."),
-                ).lastrowid
-                conn.execute(
-                    """
-                    INSERT INTO BookTransactions (request_id, book_id, student_id, action_type, notes)
-                    VALUES (?, ?, ?, 'Requested', ?)
-                    """,
-                    (rid, b1["book_id"], u1["student_id"], "Student submitted online borrow request."),
-                )
-
-            # 2) Currently Borrowed physical copy (1 copy checked out -> available reduced by 1)
-            if u2 and b2:
-                req_dt = (now - timedelta(days=5)).strftime("%Y-%m-%d")
-                brw_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d")
-                due_dt = (now + timedelta(days=10)).strftime("%Y-%m-%d")
-                rid = conn.execute(
-                    """
-                    INSERT INTO BorrowRequests (
-                        book_id, student_id, student_name, student_email, usn,
-                        request_date, approved_date, borrow_date, due_date, status, notes, librarian_notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Borrowed', ?, ?)
-                    """,
-                    (b2["book_id"], u2["student_id"], "Karthik Menon", "karthik.menon@cse.edu", "1RV22CS048",
-                     req_dt, brw_dt, brw_dt, due_dt, "Exam revision.", "ID verified at Counter 2."),
-                ).lastrowid
-                new_avail = max(0, b2["total_copies"] - 1)
-                status = compute_availability_status(new_avail, b2["total_copies"], 0, 1)
-                conn.execute(
-                    "UPDATE Books SET available_copies = ?, borrowed_copies = 1, availability_status = ? WHERE book_id = ?",
-                    (new_avail, status, b2["book_id"]),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO BookTransactions (request_id, book_id, student_id, action_type, borrow_date, due_date, notes)
-                    VALUES (?, ?, ?, 'Handed Over', ?, ?, ?)
-                    """,
-                    (rid, b2["book_id"], u2["student_id"], brw_dt, due_dt, "Physical copy handed over at library counter."),
-                )
-
-            # 3) One Overdue copy so librarian overdue tracking shows live data
-            if u1 and b3:
-                req_dt = (now - timedelta(days=21)).strftime("%Y-%m-%d")
-                brw_dt = (now - timedelta(days=19)).strftime("%Y-%m-%d")
-                due_dt = (now - timedelta(days=5)).strftime("%Y-%m-%d")
-                rid = conn.execute(
-                    """
-                    INSERT INTO BorrowRequests (
-                        book_id, student_id, student_name, student_email, usn,
-                        request_date, approved_date, borrow_date, due_date, status, notes, librarian_notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Borrowed', ?, ?)
-                    """,
-                    (b3["book_id"], u1["student_id"], "Ananya Rao", "ananya.rao@cse.edu", "1RV22CS014",
-                     req_dt, brw_dt, brw_dt, due_dt, "OS mid-semester prep.", "ID verified at Counter 2."),
-                ).lastrowid
-                new_avail = max(0, b3["total_copies"] - 1)
-                status = compute_availability_status(new_avail, b3["total_copies"], 0, 1)
-                conn.execute(
-                    "UPDATE Books SET available_copies = ?, borrowed_copies = 1, availability_status = ? WHERE book_id = ?",
-                    (new_avail, status, b3["book_id"]),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO BookTransactions (request_id, book_id, student_id, action_type, borrow_date, due_date, notes)
-                    VALUES (?, ?, ?, 'Handed Over', ?, ?, ?)
-                    """,
-                    (rid, b3["book_id"], u1["student_id"], brw_dt, due_dt, "Physical copy handed over at library counter."),
-                )
-                refresh_overdue_statuses(conn)
-
-        print(f"CSE College Library database ready at {Config.DATABASE_PATH}")
+        print(f"BookBridge CSE database ready at {Config.DATABASE_PATH}")
     finally:
         conn.close()
 
 
-def create_librarian_interactive() -> None:
-    init_database(reset=False)
+def create_admin_interactive() -> None:
+    init_database()
     print("\n--- BookBridge Librarian Account Setup ---")
-    full_name = input("Librarian full name: ").strip() or "Head Librarian"
+    full_name = input("Librarian full name: ").strip() or "BookBridge Librarian"
     email = input("Librarian email: ").strip().lower()
-    staff_id = input("Staff ID (e.g. LIB-01): ").strip().upper() or "LIB-01"
+    username = input("Username (optional, e.g. librarian): ").strip().lower() or None
+    phone = input("Phone (optional): ").strip()
     password = getpass.getpass("Password (min 8 chars): ")
 
     if not email or "@" not in email:
@@ -521,17 +633,17 @@ def create_librarian_interactive() -> None:
 
     conn = get_connection()
     try:
-        existing = conn.execute("SELECT librarian_id FROM Librarians WHERE email = ?", (email,)).fetchone()
+        existing = conn.execute("SELECT user_id FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
         if existing:
             conn.execute(
-                "UPDATE Librarians SET full_name = ?, staff_id = ?, password_hash = ? WHERE librarian_id = ?",
-                (full_name, staff_id, _hash_password(password), existing["librarian_id"]),
+                "UPDATE Users SET full_name=?, username=?, phone=?, password_hash=?, role='admin' WHERE user_id=?",
+                (full_name, username, phone, _hash_password(password), existing["user_id"]),
             )
             print(f"Updated librarian account '{email}'.")
         else:
             conn.execute(
-                "INSERT INTO Librarians (full_name, email, staff_id, password_hash) VALUES (?, ?, ?, ?)",
-                (full_name, email, staff_id, _hash_password(password)),
+                "INSERT INTO Users (full_name, email, username, phone, password_hash, role) VALUES (?, ?, ?, ?, ?, 'admin')",
+                (full_name, email, username, phone, _hash_password(password)),
             )
             print(f"Created librarian account '{email}'.")
     finally:
@@ -539,12 +651,10 @@ def create_librarian_interactive() -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Initialize the BookBridge CSE College Library SQLite database.")
-    parser.add_argument("--reset", action="store_true", help="Rebuild database cleanly and re-seed books.")
-    parser.add_argument("--create-librarian", "--create-admin", dest="create_librarian", action="store_true",
-                        help="Create or update a librarian account.")
+    parser = argparse.ArgumentParser(description="Migrate and seed the BookBridge CSE SQLite database non-destructively.")
+    parser.add_argument("--create-admin", action="store_true", help="Create or update a librarian account.")
     args = parser.parse_args()
-    if args.create_librarian:
-        create_librarian_interactive()
+    if args.create_admin:
+        create_admin_interactive()
     else:
-        init_database(reset=args.reset)
+        init_database()

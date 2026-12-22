@@ -16,47 +16,26 @@ class Config:
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = os.environ.get("FLASK_ENV") == "production"
 
+    # Exclusive Computer Science and Engineering categories
     CATEGORIES = [
-        "C Programming",
-        "Python Programming",
-        "Java Programming",
+        "Programming Languages",
         "Data Structures and Algorithms",
         "Database Management Systems",
         "Operating Systems",
         "Computer Networks",
-        "Computer Organization and Architecture",
         "Software Engineering",
         "Web Development",
-        "Artificial Intelligence and Machine Learning",
-        "Interview and Placement Preparation",
+        "Artificial Intelligence",
+        "Machine Learning",
+        "Computer Organization and Architecture",
+        "Cybersecurity",
+        "Cloud Computing",
+        "Computer Science Mathematics",
     ]
 
-    BORROW_STATUSES = (
-        "Pending",
-        "Approved",
-        "Rejected",
-        "Borrowed",
-        "Returned",
-        "Overdue",
-    )
-
-    DEFAULT_LIBRARY_INFO = {
-        "banner_text": (
-            "BookBridge is connected to the college library. Students can reserve books "
-            "online and collect them physically from the designated library counter after approval."
-        ),
-        "opening_hours": "Mon – Fri: 09:00 – 17:30 | Sat: 09:30 – 14:00 | Sun: Closed",
-        "counter_location": "CSE Department Library, Ground Floor — Issue & Return Counter 2",
-        "collection_instructions": (
-            "Wait until your request status changes to Approved in your Student Dashboard. "
-            "Visit the designated library counter with your valid College ID card and request ID. "
-            "The librarian will verify your identity and hand over the physical copy."
-        ),
-        "return_instructions": (
-            "Bring the borrowed book back directly to the library counter on or before the due date. "
-            "Wait for the librarian to inspect the copy and mark it Returned so your account and "
-            "available inventory update immediately."
-        ),
-        "contact_email": "cse-library@bookbridge.edu",
-        "loan_duration_days": 14,
-    }
+    BOOK_CONDITIONS = ("Like New", "Good", "Acceptable")
+    AVAILABILITY_STATUSES = ("Available", "Partially Available", "Borrowed", "Unavailable")
+    BORROW_STATUSES = ("Pending", "Approved", "Issued", "Returned", "Rejected")
+    ACTIVE_BORROW_STATUSES = ("Pending", "Approved", "Issued", "Borrowed")
+    EXCHANGE_STATUSES = ("Pending", "Accepted", "Rejected", "Completed")
+    USER_ROLES = ("user", "admin")

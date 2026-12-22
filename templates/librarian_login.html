@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Librarian Login — BookBridge CSE{% endblock %}
+
+{% block content %}
+<div class="auth-wrap">
+  <div class="auth-card" style="border-top:3px solid var(--forest);">
+    <span class="eyebrow">Administrator Access</span>
+    <h1>Librarian Login</h1>
+    <p class="auth-sub">Sign in with your administrator email or username to manage CSE textbooks, physical availability, borrow requests, and returns.</p>
+
+    <form method="post" action="{{ url_for('librarian_login') }}" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="field">
+        <label for="libIdentifier">Email or Username</label>
+        <input id="libIdentifier" type="text" name="identifier" class="input" required autocomplete="username" value="{{ identifier }}" placeholder="librarian@example.edu or username">
+      </div>
+      <div class="field">
+        <label for="libPassword">Password</label>
+        <input id="libPassword" type="password" name="password" class="input" required autocomplete="current-password" placeholder="Enter your password">
+      </div>
+      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Sign In to Librarian Console</button>
+    </form>
+
+    <div class="auth-footer">
+      {% if not has_admin %}
+        First-time administrator? <a href="{{ url_for('admin_setup') }}"><strong>Complete Librarian Setup</strong></a><br>
+      {% endif %}
+      <span style="display:inline-block;margin-top:8px;font-size:0.84rem;">
+        Student looking for textbooks? <a href="{{ url_for('student_login') }}">Go to Student Login</a>
+      </span>
+    </div>
+  </div>
+</div>
+{% endblock %}

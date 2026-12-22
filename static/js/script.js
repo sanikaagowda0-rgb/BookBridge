@@ -18,7 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  // 3. Cover Image Preview on Admin Upload
+  // 3. Cover Image Preview on Book & Exchange Uploads
   document.querySelectorAll('input[type="file"][data-preview-target]').forEach((input) => {
     input.addEventListener('change', () => {
       const img = document.getElementById(input.dataset.previewTarget || '');
@@ -102,8 +102,8 @@ document.addEventListener('DOMContentLoaded', () => {
       coverLink.appendChild(img);
     } else {
       const cloth = make('div', 'book-cover-cloth');
-      cloth.style.backgroundColor = book.palette_bg || '#0F294A';
-      cloth.style.color = book.palette_ink || '#E2EEFA';
+      cloth.style.backgroundColor = book.palette_bg || '#1B4332';
+      cloth.style.color = book.palette_ink || '#F4EFE2';
       cloth.appendChild(make('span', 'cloth-spine'));
       cloth.appendChild(make('span', 'cloth-cat', book.category));
       cloth.appendChild(make('span', 'cloth-title', book.title));
@@ -113,12 +113,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const body = make('div', 'book-card-body');
     const meta = make('div', 'book-meta-line');
-    meta.appendChild(make('span', '', book.category));
+    meta.appendChild(make('span', '', `#${book.book_id}`));
     const sep = make('span', '', '·');
     sep.setAttribute('aria-hidden', 'true');
     meta.appendChild(sep);
-    const statusCls = `status-text status-${book.availability_status.toLowerCase()}`;
-    meta.appendChild(make('span', statusCls, book.availability_status));
+    const slug = String(book.availability_status || 'available').toLowerCase().replaceAll(' ', '-');
+    meta.appendChild(make('span', `status-text status-${slug}`, book.availability_status));
 
     const title = make('h3', 'book-card-title');
     const titleLink = make('a', '', book.title);
@@ -127,13 +127,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const author = make('p', 'book-card-author', book.author);
 
-    const availCopies = Number(book.available_copies ?? (book.availability_status === 'Available' ? 1 : 0));
+    const availCopies = Number(book.available_copies ?? 0);
     const totalCopies = Number(book.total_copies ?? availCopies);
     const copyMeta = make('div', 'copy-meta-line');
     copyMeta.appendChild(make('span', 'tabular', `${availCopies}/${totalCopies} copies available`));
-    if (book.shelf_location) {
-      copyMeta.appendChild(make('span', 'shelf-code', book.shelf_location));
-    }
 
     const actions = make('div', 'book-card-actions');
     const viewBtn = make('a', 'btn btn-secondary btn-sm', 'View Details');
@@ -141,11 +138,11 @@ document.addEventListener('DOMContentLoaded', () => {
     actions.appendChild(viewBtn);
 
     if (availCopies > 0) {
-      const borrowBtn = make('a', 'btn btn-primary btn-sm', 'Request Book');
-      borrowBtn.href = book.borrow_url;
+      const borrowBtn = make('a', 'btn btn-primary btn-sm', 'Request Borrow');
+      borrowBtn.href = book.detail_url;
       actions.appendChild(borrowBtn);
     } else {
-      const disabledBtn = make('span', 'btn btn-ghost btn-sm', 'No Copies');
+      const disabledBtn = make('span', 'btn btn-ghost btn-sm', 'Unavailable');
       disabledBtn.setAttribute('aria-disabled', 'true');
       actions.appendChild(disabledBtn);
     }
@@ -184,7 +181,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await res.json();
       grid.textContent = '';
       if (countEl) {
-        countEl.textContent = `${data.count} ${data.count === 1 ? 'book' : 'books'} found`;
+        countEl.textContent = `${data.count} ${data.count === 1 ? 'textbook' : 'textbooks'} found`;
       }
       if (data.books.length === 0) {
         grid.hidden = true;
@@ -195,7 +192,7 @@ document.addEventListener('DOMContentLoaded', () => {
         data.books.forEach((b) => grid.appendChild(renderCard(b)));
       }
     } catch (_err) {
-      // Fall back quietly
+      // Fall back to standard form GET submit
     }
   }
 

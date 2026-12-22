@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Community Book Exchange — BookBridge{% endblock %}
+
+{% block content %}
+<section class="page-banner">
+  <div class="container">
+    <div class="banner-row">
+      <div>
+        <span class="eyebrow">Peer-to-Peer Sharing</span>
+        <h1>Community Book Exchange</h1>
+        <p>Browse personal books shared by fellow readers, propose a trade from your shelf, and confirm together once the exchange is complete.</p>
+      </div>
+      <div>
+        <a href="{{ url_for('list_exchange_book') }}" class="btn btn-primary btn-lg">List Your Book</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:36px;">
+  <div class="container">
+    <form class="filter-panel" method="get" action="{{ url_for('exchange') }}">
+      <div class="filter-grid filter-grid-exchange">
+        <div class="field">
+          <label for="exchangeSearch">Search Listings</label>
+          <input id="exchangeSearch" type="search" name="q" value="{{ search }}" class="input" placeholder="Book title, author, or category">
+        </div>
+        <div class="field">
+          <label for="exchangeCategory">Category</label>
+          <select id="exchangeCategory" name="category" class="select">
+            <option value="">All Categories</option>
+            {% for cat in categories %}
+              <option value="{{ cat }}" {% if selected_category == cat %}selected{% endif %}>{{ cat }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="exchangeCondition">Condition</label>
+          <select id="exchangeCondition" name="condition" class="select">
+            <option value="">Any Condition</option>
+            {% for cond in conditions %}
+              <option value="{{ cond }}" {% if selected_condition == cond %}selected{% endif %}>{{ cond }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="submit" class="btn btn-primary">Filter</button>
+          <a href="{{ url_for('exchange') }}" class="btn btn-secondary">Clear</a>
+        </div>
+      </div>
+    </form>
+
+    <div class="results-bar">
+      <span class="tabular">{{ listings|length }} {{ 'listing' if listings|length == 1 else 'listings' }} available</span>
+      <a href="{{ url_for('my_exchange') }}">Manage My Exchanges &rarr;</a>
+    </div>
+
+    {% if listings %}
+      <div class="books-grid">
+        {% for item in listings %}
+          {% set cover_url = cover_url_for(item.image) %}
+          {% set pal = cover_palette(item.title) %}
+          <article class="book-card">
+            <a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}" class="book-cover-frame">
+              {% if cover_url %}
+                <img src="{{ cover_url }}" alt="{{ item.title }} photo" loading="lazy">
+              {% else %}
+                <div class="book-cover-cloth" style="background-color: {{ pal.bg }}; color: {{ pal.ink }};">
+                  <span class="cloth-spine"></span>
+                  <span class="cloth-cat">{{ item.category }}</span>
+                  <span class="cloth-title">{{ item.title }}</span>
+                  <span class="cloth-author">{{ item.author }}</span>
+                </div>
+              {% endif %}
+            </a>
+            <div class="book-card-body">
+              <div class="book-meta-line">
+                <span>{{ item.category }}</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>{{ item.condition }}</span>
+              </div>
+              <h3 class="book-card-title">
+                <a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}">{{ item.title }}</a>
+              </h3>
+              <p class="book-card-author">{{ item.author }}</p>
+              <div class="copy-meta-line">
+                <span>Shared by {{ item.owner_name }}</span>
+              </div>
+              <div class="book-card-actions">
+                {% if current_user and current_user.user_id == item.user_id %}
+                  <a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}" class="btn btn-ghost btn-sm">Your Listing</a>
+                {% else %}
+                  <a href="{{ url_for('exchange_details', listing_id=item.listing_id) }}" class="btn btn-primary btn-sm">Request Exchange</a>
+                {% endif %}
+              </div>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <h3>No exchange listings match right now</h3>
+        <p>Clear your filters or share one of your own books with the community.</p>
+        <div style="margin-top:16px;">
+          <a href="{{ url_for('list_exchange_book') }}" class="btn btn-primary">List Your Book</a>
+        </div>
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
