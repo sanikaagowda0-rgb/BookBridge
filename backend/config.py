@@ -6,8 +6,14 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class Config:
     SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-    DATABASE_PATH = os.path.join(BASE_DIR, "database", "library.db")
-    UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
+    DATABASE_PATH = os.path.abspath(
+        os.environ.get("DATABASE_PATH", "").strip()
+        or os.path.join(BASE_DIR, "database", "library.db")
+    )
+    UPLOAD_FOLDER = os.path.abspath(
+        os.environ.get("UPLOAD_FOLDER", "").strip()
+        or os.path.join(BASE_DIR, "uploads")
+    )
     MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB max upload
     ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
 
@@ -51,7 +57,13 @@ class Config:
 
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
-    SESSION_COOKIE_SECURE = os.environ.get("FLASK_ENV") == "production"
+    _secure_env = os.environ.get("SESSION_COOKIE_SECURE", "").strip().lower()
+    if _secure_env in ("1", "true", "yes"):
+        SESSION_COOKIE_SECURE = True
+    elif _secure_env in ("0", "false", "no"):
+        SESSION_COOKIE_SECURE = False
+    else:
+        SESSION_COOKIE_SECURE = os.environ.get("FLASK_ENV") == "production" or bool(os.environ.get("RENDER"))
 
     # Exclusive Computer Science and Engineering categories
     CATEGORIES = [

@@ -622,31 +622,83 @@ app.get('/borrow', async (req, res, next) => {
     const preselect = Number(req.query.book_id || 0);
     const data = await runBridge('available_books');
     const csrf = req.bb.sess.csrf_token;
-    const bookOpts = data.books
+    const books = Array.isArray(data.books) ? data.books : [];
+    const bookOpts = books
       .map((bk) => {
-        const disabled = Number(bk.available_copies) <= 0 ? ' disabled' : '';
+        const avail = Number(bk.available_copies ?? 0);
+        const total = Number(bk.total_copies ?? avail);
+        const disabled = avail <= 0 ? ' disabled' : '';
         const selected = preselect === Number(bk.book_id) ? ' selected' : '';
-        return `<option value="${esc(bk.book_id)}"${selected}${disabled}>#${esc(bk.book_id)} — ${esc(bk.title)} (${esc(bk.author)}) [${esc(bk.available_copies)}/${esc(bk.total_copies)} available]</option>`;
+        return `<option value="${esc(bk.book_id)}" data-title="${esc(bk.title)}" data-author="${esc(bk.author)}" data-category="${esc(bk.category)}" data-available="${esc(avail)}" data-total="${esc(total)}"${selected}${disabled}>#${esc(bk.book_id)} — ${esc(bk.title)} (${esc(bk.author)}) [${esc(avail)}/${esc(total)} available]</option>`;
+      })
+      .join('');
+    const bookCards = books
+      .map((bk) => {
+        const avail = Number(bk.available_copies ?? 0);
+        const total = Number(bk.total_copies ?? avail);
+        const isSelected = preselect === Number(bk.book_id);
+        const cls = `borrow-book-option${isSelected ? ' is-selected' : ''}${avail <= 0 ? ' is-unavailable' : ''}`;
+        const statusCls = avail > 0 ? 'status-available' : 'status-unavailable';
+        const statusText = avail > 0 ? `${esc(avail)}/${esc(total)} available` : 'Unavailable';
+        const pickLabel = isSelected ? 'Selected' : (avail > 0 ? 'Select' : 'Out of stock');
+        return `<button type="button" class="${cls}" data-book-id="${esc(bk.book_id)}" aria-selected="${isSelected ? 'true' : 'false'}"${avail <= 0 ? ' disabled' : ''}>
+          <span class="borrow-book-main">
+            <strong class="borrow-book-title">${esc(bk.title)}</strong>
+            <span class="borrow-book-author">${esc(bk.author)} &middot; ${esc(bk.category)} &middot; #${esc(bk.book_id)}</span>
+          </span>
+          <span class="borrow-book-side">
+            <span class="status-text ${statusCls} tabular">${statusText}</span>
+            <span class="borrow-pick-label">${pickLabel}</span>
+          </span>
+        </button>`;
       })
       .join('');
     const durOpts = data.allowed_durations
       .map((d) => `<option value="${d}"${d === 14 ? ' selected' : ''}>${d} days</option>`)
       .join('');
+    const countWord = books.length === 1 ? 'book' : 'books';
+    const textWord = books.length === 1 ? 'textbook' : 'textbooks';
     let formArea = '';
     if (req.bb.user && req.bb.user.role === 'admin') {
       formArea = `<div class="panel"><h2>Librarian Account Active</h2><p style="color:var(--ink-soft);">Borrowing requests are submitted by registered Cambridge students only. Review student requests from the Librarian Console.</p><a href="/librarian?section=borrow-requests" class="btn btn-primary">Open Borrow Requests</a></div>`;
     } else if (!req.bb.user) {
       formArea = `<div class="panel"><h2>Student Login Required</h2><p style="color:var(--ink-soft);margin-bottom:16px;">Sign in with your official <strong>@cambridge.edu.in</strong> college email address to submit a book borrowing request.</p><div style="display:flex;gap:10px;flex-wrap:wrap;"><a href="/student/login?next=${encodeURIComponent('/borrow')}" class="btn btn-primary">Student Login</a><a href="/student/register?next=${encodeURIComponent('/borrow')}" class="btn btn-secondary">Student Register</a></div></div>`;
+    } else if (books.length === 0) {
+      formArea = `<div class="panel"><div class="panel-head"><h2>Submit Borrow Request</h2><span class="borrow-catalog-badge tabular" id="borrowCatalogBadge">0 books in catalogue</span></div>
+        <div class="empty-state" style="padding:36px 20px;"><h3>No CSE textbooks in the catalogue yet</h3><p>The library catalogue currently has no books available to borrow. Please check back later or visit <a href="/explore"><strong>Explore Books</strong></a>.</p></div></div>`;
     } else {
-      formArea = `<div class="panel"><div class="panel-head"><h2>Submit Borrow Request</h2></div>
-        <form method="post" action="/borrow" class="form-stack">
+      formArea = `<div class="panel"><div class="panel-head"><h2>Submit Borrow Request</h2><span class="borrow-catalog-badge tabular" id="borrowCatalogBadge">${books.length} ${countWord} in catalogue</span></div>
+        <form id="borrowRequestForm" method="post" action="/borrow" class="form-stack">
           <input type="hidden" name="csrf_token" value="${esc(csrf)}">
-          <div class="field"><label for="borrowBookSelect">Select CSE Textbook *</label><select id="borrowBookSelect" name="book_id" class="select" required><option value="">Choose a textbook from the library catalogue</option>${bookOpts}</select></div>
+          <div class="field">
+            <label for="borrowSearchInput">Search CSE Textbooks</label>
+            <div class="search-field-wrap">
+              <input id="borrowSearchInput" type="search" class="input" placeholder="Search by book title or author..." autocomplete="off" aria-describedby="borrowSearchStatus">
+              <button type="button" id="borrowSearchClear" class="search-clear-btn" aria-label="Clear book search" hidden>&times;</button>
+            </div>
+            <div class="borrow-results-meta">
+              <span id="borrowSearchStatus" class="field-hint" aria-live="polite">Showing ${books.length} CSE ${textWord} from the library catalogue.</span>
+              <span id="borrowSearchLoading" class="borrow-loading" hidden>Loading books&hellip;</span>
+            </div>
+            <div id="borrowSearchError" class="borrow-error" role="alert" hidden></div>
+          </div>
+          <div class="field">
+            <label for="borrowBookSelect">Select CSE Textbook *</label>
+            <select id="borrowBookSelect" name="book_id" class="select" required>
+              <option value="">Choose a textbook from the library catalogue</option>
+              ${bookOpts}
+            </select>
+            <div id="borrowSelectedSummary" class="borrow-selected-summary" hidden aria-live="polite"></div>
+          </div>
+          <div class="field">
+            <span class="borrow-list-label">Quick Select from Catalogue</span>
+            <div id="borrowBookResults" class="borrow-book-list" role="listbox" aria-label="Matching CSE textbooks">${bookCards}</div>
+          </div>
           <div class="form-row-2">
             <div class="field"><label for="borrowDurationSelect">Preferred Borrowing Duration *</label><select id="borrowDurationSelect" name="duration_days" class="select duration-select" required>${durOpts}</select><span class="field-hint">The librarian may approve or adjust this duration before issuing.</span></div>
-            <div class="field"><label for="borrowNotesInput">Pickup / Study Notes (optional)</label><input id="borrowNotesInput" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, exam prep, or preferred pickup note"></div>
+            <div class="field"><label for="borrowNotesInput">Additional Notes (optional)</label><input id="borrowNotesInput" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, exam prep, or preferred pickup note"></div>
           </div>
-          <div><button type="submit" class="btn btn-primary btn-lg">Submit Borrow Request</button></div>
+          <div><button type="submit" id="borrowSubmitBtn" class="btn btn-primary btn-lg">Submit Borrow Request</button></div>
         </form>
       </div>`;
     }

@@ -258,4 +258,265 @@ document.addEventListener('DOMContentLoaded', () => {
       updateBooks();
     });
   }
+
+  // 6. Live Book Search & Quick Selection on /borrow (reuses SQLite /api/books)
+  const borrowForm = document.getElementById('borrowRequestForm');
+  const borrowSearchInput = document.getElementById('borrowSearchInput');
+  const borrowSearchClear = document.getElementById('borrowSearchClear');
+  const borrowSearchStatus = document.getElementById('borrowSearchStatus');
+  const borrowSearchLoading = document.getElementById('borrowSearchLoading');
+  const borrowSearchError = document.getElementById('borrowSearchError');
+  const borrowSelect = document.getElementById('borrowBookSelect');
+  const borrowResults = document.getElementById('borrowBookResults');
+  const borrowSummary = document.getElementById('borrowSelectedSummary');
+  const borrowBadge = document.getElementById('borrowCatalogBadge');
+  const borrowSubmitBtn = document.getElementById('borrowSubmitBtn');
+
+  if (borrowForm && borrowSelect) {
+    let borrowDebounce = null;
+    let borrowAbort = null;
+    let borrowSubmitting = false;
+
+    // Cache initial server-rendered books so selections and error fallbacks stay accurate
+    const knownBooks = new Map();
+    Array.from(borrowSelect.options).forEach((opt) => {
+      if (!opt.value) return;
+      knownBooks.set(String(opt.value), {
+        book_id: Number(opt.value),
+        title: opt.dataset.title || opt.textContent || '',
+        author: opt.dataset.author || '',
+        category: opt.dataset.category || '',
+        available_copies: Number(opt.dataset.available ?? 0),
+        total_copies: Number(opt.dataset.total ?? 0),
+      });
+    });
+
+    function sortAvailableFirst(list) {
+      return [...list].sort((a, b) => {
+        const aAvail = Number(a.available_copies ?? 0) > 0 ? 0 : 1;
+        const bAvail = Number(b.available_copies ?? 0) > 0 ? 0 : 1;
+        if (aAvail !== bAvail) return aAvail - bAvail;
+        return String(a.title || '').localeCompare(String(b.title || ''));
+      });
+    }
+
+    function updateSelectedSummary() {
+      const selectedId = String(borrowSelect.value || '');
+      if (borrowResults) {
+        borrowResults.querySelectorAll('.borrow-book-option').forEach((btn) => {
+          const isMatch = btn.dataset.bookId === selectedId && selectedId !== '';
+          btn.classList.toggle('is-selected', isMatch);
+          btn.setAttribute('aria-selected', String(isMatch));
+          const pickLabel = btn.querySelector('.borrow-pick-label');
+          if (pickLabel && !btn.disabled) {
+            pickLabel.textContent = isMatch ? 'Selected' : 'Select';
+          }
+        });
+      }
+      if (!borrowSummary) return;
+      const bk = selectedId ? knownBooks.get(selectedId) : null;
+      if (!bk) {
+        borrowSummary.hidden = true;
+        borrowSummary.textContent = '';
+        return;
+      }
+      borrowSummary.hidden = false;
+      borrowSummary.textContent = '';
+      borrowSummary.appendChild(make('strong', '', `Selected: #${bk.book_id} — ${bk.title}`));
+      const extra = ` by ${bk.author} (${bk.available_copies}/${bk.total_copies} available)`;
+      borrowSummary.appendChild(document.createTextNode(extra));
+    }
+
+    function buildOptionEl(bk, selectedId, preservedNote = false) {
+      const opt = document.createElement('option');
+      const avail = Number(bk.available_copies ?? 0);
+      const total = Number(bk.total_copies ?? avail);
+      opt.value = String(bk.book_id);
+      opt.dataset.title = bk.title || '';
+      opt.dataset.author = bk.author || '';
+      opt.dataset.category = bk.category || '';
+      opt.dataset.available = String(avail);
+      opt.dataset.total = String(total);
+      opt.textContent = `#${bk.book_id} — ${bk.title} (${bk.author}) [${avail}/${total} available]${preservedNote ? ' — currently selected' : ''}`;
+      if (avail <= 0) opt.disabled = true;
+      if (String(bk.book_id) === selectedId) opt.selected = true;
+      return opt;
+    }
+
+    function renderBorrowBooks(books, query) {
+      const sorted = sortAvailableFirst(books);
+      const selectedId = String(borrowSelect.value || '');
+      sorted.forEach((bk) => knownBooks.set(String(bk.book_id), bk));
+
+      // Rebuild <select> options cleanly while preserving any active selection
+      borrowSelect.textContent = '';
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = sorted.length > 0
+        ? 'Choose a textbook from the library catalogue'
+        : 'No matching textbooks found';
+      borrowSelect.appendChild(placeholder);
+
+      const matchedIds = new Set(sorted.map((bk) => String(bk.book_id)));
+      if (selectedId && !matchedIds.has(selectedId) && knownBooks.has(selectedId)) {
+        borrowSelect.appendChild(buildOptionEl(knownBooks.get(selectedId), selectedId, true));
+      }
+      sorted.forEach((bk) => {
+        borrowSelect.appendChild(buildOptionEl(bk, selectedId));
+      });
+      borrowSelect.value = selectedId && (matchedIds.has(selectedId) || knownBooks.has(selectedId)) ? selectedId : '';
+
+      // Rebuild clickable quick-pick list
+      if (borrowResults) {
+        borrowResults.textContent = '';
+        if (sorted.length === 0) {
+          const empty = make('div', 'borrow-list-empty');
+          empty.appendChild(make('strong', '', query ? `No CSE textbooks match "${query}".` : 'No CSE textbooks are currently in the catalogue.'));
+          if (query) {
+            empty.appendChild(document.createTextNode(' Clear the search box to view all books again.'));
+          }
+          borrowResults.appendChild(empty);
+        } else {
+          sorted.forEach((bk) => {
+            const avail = Number(bk.available_copies ?? 0);
+            const total = Number(bk.total_copies ?? avail);
+            const isSelected = String(bk.book_id) === selectedId && selectedId !== '';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `borrow-book-option${isSelected ? ' is-selected' : ''}${avail <= 0 ? ' is-unavailable' : ''}`;
+            btn.dataset.bookId = String(bk.book_id);
+            btn.setAttribute('aria-selected', String(isSelected));
+            if (avail <= 0) btn.disabled = true;
+
+            const main = make('span', 'borrow-book-main');
+            main.appendChild(make('strong', 'borrow-book-title', bk.title));
+            main.appendChild(make('span', 'borrow-book-author', `${bk.author} · ${bk.category} · #${bk.book_id}`));
+
+            const side = make('span', 'borrow-book-side');
+            side.appendChild(make(
+              'span',
+              `status-text ${avail > 0 ? 'status-available' : 'status-unavailable'} tabular`,
+              avail > 0 ? `${avail}/${total} available` : 'Unavailable'
+            ));
+            side.appendChild(make(
+              'span',
+              'borrow-pick-label',
+              isSelected ? 'Selected' : (avail > 0 ? 'Select' : 'Out of stock')
+            ));
+
+            btn.appendChild(main);
+            btn.appendChild(side);
+            borrowResults.appendChild(btn);
+          });
+        }
+      }
+
+      if (borrowSearchStatus) {
+        if (query) {
+          borrowSearchStatus.textContent = `${sorted.length} matching CSE ${sorted.length === 1 ? 'textbook' : 'textbooks'} for "${query}".`;
+        } else {
+          borrowSearchStatus.textContent = `Showing ${sorted.length} CSE ${sorted.length === 1 ? 'textbook' : 'textbooks'} from the library catalogue.`;
+        }
+      }
+      if (borrowBadge && !query) {
+        borrowBadge.textContent = `${sorted.length} ${sorted.length === 1 ? 'book' : 'books'} in catalogue`;
+      }
+      updateSelectedSummary();
+    }
+
+    async function fetchBorrowBooks() {
+      const q = (borrowSearchInput?.value || '').trim();
+      if (borrowSearchClear) borrowSearchClear.hidden = !q;
+      if (borrowSearchError) {
+        borrowSearchError.hidden = true;
+        borrowSearchError.textContent = '';
+      }
+      if (borrowAbort) borrowAbort.abort();
+      borrowAbort = new AbortController();
+      if (borrowSearchLoading) borrowSearchLoading.hidden = false;
+
+      try {
+        const params = new URLSearchParams({ sort: 'az' });
+        if (q) params.set('q', q);
+        const res = await fetch(`/api/books?${params.toString()}`, {
+          headers: { Accept: 'application/json' },
+          signal: borrowAbort.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data.books)) throw new Error('Invalid catalogue response');
+        renderBorrowBooks(data.books, q);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (borrowSearchError) {
+          borrowSearchError.textContent = 'Could not load books right now. Please try searching again or choose from the loaded catalogue list.';
+          borrowSearchError.hidden = false;
+        }
+      } finally {
+        if (borrowSearchLoading) borrowSearchLoading.hidden = true;
+      }
+    }
+
+    borrowSearchInput?.addEventListener('input', () => {
+      const q = (borrowSearchInput.value || '').trim();
+      if (borrowSearchClear) borrowSearchClear.hidden = !q;
+      clearTimeout(borrowDebounce);
+      borrowDebounce = setTimeout(fetchBorrowBooks, 150);
+    });
+
+    borrowSearchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(borrowDebounce);
+        fetchBorrowBooks();
+      }
+    });
+
+    borrowSearchClear?.addEventListener('click', () => {
+      if (borrowSearchInput) {
+        borrowSearchInput.value = '';
+        borrowSearchInput.focus();
+      }
+      borrowSearchClear.hidden = true;
+      clearTimeout(borrowDebounce);
+      fetchBorrowBooks();
+    });
+
+    borrowResults?.addEventListener('click', (e) => {
+      const btn = e.target.closest('.borrow-book-option');
+      if (!btn || btn.disabled) return;
+      const id = btn.dataset.bookId || '';
+      if (!id) return;
+      borrowSelect.value = id;
+      updateSelectedSummary();
+      borrowSelect.focus({ preventScroll: true });
+    });
+
+    borrowSelect.addEventListener('change', updateSelectedSummary);
+
+    borrowForm.addEventListener('submit', (e) => {
+      if (borrowSubmitting) {
+        e.preventDefault();
+        return;
+      }
+      const chosenId = String(borrowSelect.value || '').trim();
+      const chosenBook = chosenId ? knownBooks.get(chosenId) : null;
+      if (!chosenId || !chosenBook || Number(chosenBook.available_copies ?? 0) <= 0) {
+        e.preventDefault();
+        if (borrowSearchError) {
+          borrowSearchError.textContent = 'Please select an available CSE textbook before submitting your request.';
+          borrowSearchError.hidden = false;
+        }
+        borrowSelect.focus();
+        return;
+      }
+      borrowSubmitting = true;
+      if (borrowSubmitBtn) {
+        borrowSubmitBtn.disabled = true;
+        borrowSubmitBtn.textContent = 'Submitting Request…';
+      }
+    });
+
+    updateSelectedSummary();
+  }
 });

@@ -42,9 +42,14 @@ from backend.notifications import (
 
 app = Flask(__name__)
 app.config.from_object(Config)
+try:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+except ImportError:
+    pass
 
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
-os.makedirs(os.path.dirname(app.config["DATABASE_PATH"]), exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(app.config["DATABASE_PATH"])), exist_ok=True)
 
 init_database()
 if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
@@ -296,14 +301,14 @@ def categories_page():
 
 @app.route("/borrow")
 def borrow_page():
-    db = get_db()
-    available_books = db.execute(
-        "SELECT * FROM Books WHERE available_copies > 0 ORDER BY title ASC"
-    ).fetchall()
+    # Reuse the exact same catalog query used by Explore Books (/explore and /api/books)
+    all_books = list(query_books(sort="az"))
+    books = sorted(all_books, key=lambda b: (0 if int(b["available_copies"] or 0) > 0 else 1, (b["title"] or "").lower()))
     selected_id = request.args.get("book_id", type=int)
     return render_template(
         "borrow.html",
-        available_books=available_books,
+        books=books,
+        available_books=[b for b in books if int(b["available_copies"] or 0) > 0],
         selected_book_id=selected_id,
     )
 
@@ -370,18 +375,19 @@ def borrow_book_form():
     if not raw_id.isdigit():
         flash("Please select a CSE textbook to borrow.", "error")
         return redirect(url_for("borrow_page"))
-    return borrow_book(int(raw_id))
+    return borrow_book(int(raw_id), redirect_on_error=url_for("borrow_page"))
 
 
 @app.route("/books/<int:book_id>/borrow", methods=["POST"])
 @student_required
-def borrow_book(book_id: int):
+def borrow_book(book_id: int, redirect_on_error=None):
+    error_target = redirect_on_error or url_for("book_details", book_id=book_id)
     db = get_db()
     notes = request.form.get("notes", "").strip()[:400]
     dur_raw = request.form.get("duration_days", str(app.config["LOAN_DURATION_DAYS"])).strip()
     if not dur_raw.isdigit() or int(dur_raw) not in app.config["ALLOWED_DURATIONS"]:
         flash("Please choose a valid borrowing duration (7, 14, 21, or 30 days).", "error")
-        return redirect(url_for("book_details", book_id=book_id))
+        return redirect(error_target)
     duration_days = int(dur_raw)
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -391,11 +397,14 @@ def borrow_book(book_id: int):
         ).fetchone()
         if not book:
             db.execute("ROLLBACK")
+            if redirect_on_error:
+                flash("Selected CSE textbook was not found in the library catalogue.", "error")
+                return redirect(error_target)
             abort(404)
         if int(book["available_copies"]) <= 0:
             db.execute("ROLLBACK")
             flash("Sorry, no physical copies of this textbook are currently available.", "error")
-            return redirect(url_for("book_details", book_id=book_id))
+            return redirect(error_target)
 
         dup = db.execute(
             """
@@ -428,7 +437,7 @@ def borrow_book(book_id: int):
     except sqlite3.Error:
         db.execute("ROLLBACK")
         flash("Could not submit your borrowing request. Please try again.", "error")
-        return redirect(url_for("book_details", book_id=book_id))
+        return redirect(error_target)
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +768,7 @@ def student_register():
         db = get_db()
         try:
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT user_id, password_hash FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+            existing = db.execute("SELECT user_id, password_hash, role FROM Users WHERE LOWER(TRIM(email)) = LOWER(?)", (email,)).fetchone()
             if existing:
                 if existing["password_hash"] == "!CLAIM_REQUIRED":
                     db.execute(
@@ -818,6 +827,9 @@ def student_login():
         user = get_db().execute(
             "SELECT * FROM Users WHERE LOWER(TRIM(email)) = LOWER(?)", (email,)
         ).fetchone()
+        if user and user["password_hash"] == "!CLAIM_REQUIRED":
+            flash("Please complete student registration with this email address to set your password before signing in.", "warning")
+            return render_template("student_login.html", email=email), 401
         if not user or not verify_password(user["password_hash"], password):
             flash("Invalid student email or password.", "error")
             return render_template("student_login.html", email=email), 401

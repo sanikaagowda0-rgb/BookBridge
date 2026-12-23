@@ -756,7 +756,7 @@ def handle(action: str, payload: dict):
             if len(password) < 8 or password != confirm:
                 return {"ok": False, "status": 400, "message": "Passwords must match and be at least 8 characters long."}
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT user_id, password_hash, role FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+            existing = db.execute("SELECT user_id, password_hash, role FROM Users WHERE LOWER(TRIM(email)) = LOWER(?)", (email,)).fetchone()
             if existing:
                 if existing["password_hash"] == "!CLAIM_REQUIRED" and existing["role"] == "user":
                     db.execute(
@@ -809,6 +809,12 @@ def handle(action: str, payload: dict):
                 "SELECT * FROM Users WHERE LOWER(TRIM(email)) = LOWER(?) AND role = 'user'",
                 (email,),
             ).fetchone()
+            if user and user["password_hash"] == "!CLAIM_REQUIRED":
+                return {
+                    "ok": False,
+                    "status": 401,
+                    "message": "Please complete student registration with this email address to set your password before signing in.",
+                }
             if not user or not verify_password(user["password_hash"], password):
                 return {"ok": False, "status": 401, "message": "Invalid student email or password."}
             safe_user = {

@@ -39,20 +39,45 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(stored_hash: str, password: str) -> bool:
-    """Verify a password against a stored Werkzeug or PBKDF2-SHA256 hash."""
-    if not stored_hash or not password or stored_hash.startswith("!"):
+    """Verify a password against PBKDF2, scrypt, or Werkzeug hashes."""
+    if not stored_hash or password is None or password == "":
         return False
-    if stored_hash.startswith("pbkdf2:sha256:"):
+    cleaned = stored_hash.strip()
+    if not cleaned or cleaned.startswith("!"):
+        return False
+    if cleaned.startswith("pbkdf2:"):
         try:
-            header, salt, expected_hex = stored_hash.split("$", 2)
-            iterations = int(header.split(":")[2])
-            dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations)
-            return hmac.compare_digest(dk.hex(), expected_hex)
-        except (ValueError, IndexError):
+            header, salt, expected_hex = cleaned.split("$", 2)
+            parts = header.split(":")
+            if len(parts) < 2:
+                return False
+            algo = parts[1]
+            iterations = int(parts[2]) if len(parts) >= 3 and parts[2] else 600000
+            dk = hashlib.pbkdf2_hmac(algo, password.encode("utf-8"), salt.encode("utf-8"), iterations)
+            return hmac.compare_digest(dk.hex(), expected_hex.lower())
+        except (ValueError, IndexError, TypeError):
             return False
+    if cleaned.startswith("scrypt:"):
+        try:
+            header, salt, expected_hex = cleaned.split("$", 2)
+            parts = header.split(":")
+            if len(parts) == 4 and hasattr(hashlib, "scrypt"):
+                n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+                dk = hashlib.scrypt(
+                    password.encode("utf-8"),
+                    salt=salt.encode("utf-8"),
+                    n=n,
+                    r=r,
+                    p=p,
+                    maxmem=max(64 * 1024 * 1024, 256 * n * r),
+                    dklen=len(bytes.fromhex(expected_hex)),
+                )
+                return hmac.compare_digest(dk.hex(), expected_hex.lower())
+        except (ValueError, IndexError, TypeError, OSError):
+            pass
     try:
         from werkzeug.security import check_password_hash
-        return check_password_hash(stored_hash, password)
+        return check_password_hash(cleaned, password)
     except ImportError:
         return False
 

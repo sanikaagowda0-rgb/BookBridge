@@ -45,39 +45,123 @@
         </div>
       {% else %}
         <div class="panel">
-          <div class="panel-head"><h2>Submit Borrow Request</h2></div>
-          <form method="post" action="{{ url_for('borrow_page') }}" class="form-stack">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <div class="field">
-              <label for="borrowBookSelect">Select CSE Textbook *</label>
-              <select id="borrowBookSelect" name="book_id" class="select" required>
-                <option value="">Choose a textbook from the library catalogue</option>
-                {% for bk in books %}
-                  <option value="{{ bk.book_id }}" {% if selected_book_id == bk.book_id %}selected{% endif %} {% if bk.available_copies <= 0 %}disabled{% endif %}>
-                    #{{ bk.book_id }} — {{ bk.title }} ({{ bk.author }}) [{{ bk.available_copies }}/{{ bk.total_copies }} available]
-                  </option>
-                {% endfor %}
-              </select>
+          <div class="panel-head">
+            <h2>Submit Borrow Request</h2>
+            <span class="borrow-catalog-badge tabular" id="borrowCatalogBadge">{{ books|length }} {{ 'book' if books|length == 1 else 'books' }} in catalogue</span>
+          </div>
+
+          {% if not books %}
+            <div class="empty-state" style="padding:36px 20px;">
+              <h3>No CSE textbooks in the catalogue yet</h3>
+              <p>The library catalogue currently has no books available to borrow. Please check back later or visit <a href="{{ url_for('explore') }}"><strong>Explore Books</strong></a>.</p>
             </div>
-            <div class="form-row-2">
+          {% else %}
+            <form id="borrowRequestForm" method="post" action="{{ url_for('borrow_page') }}" class="form-stack">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
               <div class="field">
-                <label for="borrowDurationSelect">Preferred Borrowing Duration *</label>
-                <select id="borrowDurationSelect" name="duration_days" class="select duration-select" required>
-                  {% for d in allowed_durations %}
-                    <option value="{{ d }}" {% if d == 14 %}selected{% endif %}>{{ d }} days</option>
+                <label for="borrowSearchInput">Search CSE Textbooks</label>
+                <div class="search-field-wrap">
+                  <input
+                    id="borrowSearchInput"
+                    type="search"
+                    class="input"
+                    placeholder="Search by book title or author..."
+                    autocomplete="off"
+                    aria-describedby="borrowSearchStatus"
+                  >
+                  <button type="button" id="borrowSearchClear" class="search-clear-btn" aria-label="Clear book search" hidden>&times;</button>
+                </div>
+                <div class="borrow-results-meta">
+                  <span id="borrowSearchStatus" class="field-hint" aria-live="polite">
+                    Showing {{ books|length }} CSE {{ 'textbook' if books|length == 1 else 'textbooks' }} from the library catalogue.
+                  </span>
+                  <span id="borrowSearchLoading" class="borrow-loading" hidden>Loading books&hellip;</span>
+                </div>
+                <div id="borrowSearchError" class="borrow-error" role="alert" hidden></div>
+              </div>
+
+              <div class="field">
+                <label for="borrowBookSelect">Select CSE Textbook *</label>
+                <select id="borrowBookSelect" name="book_id" class="select" required>
+                  <option value="">Choose a textbook from the library catalogue</option>
+                  {% for bk in books %}
+                    <option
+                      value="{{ bk.book_id }}"
+                      data-title="{{ bk.title }}"
+                      data-author="{{ bk.author }}"
+                      data-category="{{ bk.category }}"
+                      data-available="{{ bk.available_copies }}"
+                      data-total="{{ bk.total_copies }}"
+                      {% if selected_book_id == bk.book_id %}selected{% endif %}
+                      {% if bk.available_copies <= 0 %}disabled{% endif %}
+                    >
+                      #{{ bk.book_id }} — {{ bk.title }} ({{ bk.author }}) [{{ bk.available_copies }}/{{ bk.total_copies }} available]
+                    </option>
                   {% endfor %}
                 </select>
-                <span class="field-hint">The librarian may approve or adjust this duration before issuing.</span>
+                <div id="borrowSelectedSummary" class="borrow-selected-summary" hidden aria-live="polite"></div>
               </div>
+
               <div class="field">
-                <label for="borrowNotesInput">Pickup / Study Notes (optional)</label>
-                <input id="borrowNotesInput" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, exam prep, or preferred pickup note">
+                <span class="borrow-list-label">Quick Select from Catalogue</span>
+                <div id="borrowBookResults" class="borrow-book-list" role="listbox" aria-label="Matching CSE textbooks">
+                  {% for bk in books %}
+                    <button
+                      type="button"
+                      class="borrow-book-option{% if selected_book_id == bk.book_id %} is-selected{% endif %}{% if bk.available_copies <= 0 %} is-unavailable{% endif %}"
+                      data-book-id="{{ bk.book_id }}"
+                      {% if bk.available_copies <= 0 %}disabled{% endif %}
+                      aria-selected="{{ 'true' if selected_book_id == bk.book_id else 'false' }}"
+                    >
+                      <span class="borrow-book-main">
+                        <strong class="borrow-book-title">{{ bk.title }}</strong>
+                        <span class="borrow-book-author">{{ bk.author }} &middot; {{ bk.category }} &middot; #{{ bk.book_id }}</span>
+                      </span>
+                      <span class="borrow-book-side">
+                        <span class="status-text {{ 'status-available' if bk.available_copies > 0 else 'status-unavailable' }} tabular">
+                          {% if bk.available_copies > 0 %}
+                            {{ bk.available_copies }}/{{ bk.total_copies }} available
+                          {% else %}
+                            Unavailable
+                          {% endif %}
+                        </span>
+                        <span class="borrow-pick-label">
+                          {% if selected_book_id == bk.book_id %}
+                            Selected
+                          {% elif bk.available_copies > 0 %}
+                            Select
+                          {% else %}
+                            Out of stock
+                          {% endif %}
+                        </span>
+                      </span>
+                    </button>
+                  {% endfor %}
+                </div>
               </div>
-            </div>
-            <div>
-              <button type="submit" class="btn btn-primary btn-lg">Submit Borrow Request</button>
-            </div>
-          </form>
+
+              <div class="form-row-2">
+                <div class="field">
+                  <label for="borrowDurationSelect">Preferred Borrowing Duration *</label>
+                  <select id="borrowDurationSelect" name="duration_days" class="select duration-select" required>
+                    {% for d in allowed_durations %}
+                      <option value="{{ d }}" {% if d == 14 %}selected{% endif %}>{{ d }} days</option>
+                    {% endfor %}
+                  </select>
+                  <span class="field-hint">The librarian may approve or adjust this duration before issuing.</span>
+                </div>
+                <div class="field">
+                  <label for="borrowNotesInput">Additional Notes (optional)</label>
+                  <input id="borrowNotesInput" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, exam prep, or preferred pickup note">
+                </div>
+              </div>
+
+              <div>
+                <button type="submit" id="borrowSubmitBtn" class="btn btn-primary btn-lg">Submit Borrow Request</button>
+              </div>
+            </form>
+          {% endif %}
         </div>
       {% endif %}
     </div>
