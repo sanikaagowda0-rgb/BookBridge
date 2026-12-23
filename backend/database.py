@@ -279,9 +279,123 @@ def _ensure_users_username_column(conn: sqlite3.Connection) -> None:
         cols = _table_cols(conn, "Users")
         if "username" not in cols:
             conn.execute("ALTER TABLE Users ADD COLUMN username TEXT COLLATE NOCASE")
+        # Legacy column kept harmlessly on existing DBs so zero historical records are dropped;
+        # clear any leftover pending verification tokens safely.
+        if "verification_token_hash" in cols:
+            conn.execute("UPDATE Users SET verification_token_hash = NULL, verification_expires_at = NULL WHERE verification_token_hash IS NOT NULL OR verification_expires_at IS NOT NULL")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON Users(username) WHERE username IS NOT NULL AND username != ''"
         )
+        # Strictly enforce at most ONE librarian account at the database layer
+        admin_count = conn.execute("SELECT COUNT(*) FROM Users WHERE role = 'admin'").fetchone()[0]
+        if admin_count <= 1:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_single_admin ON Users(role) WHERE role = 'admin'"
+            )
+
+
+def _ensure_enhancement_schema(conn: sqlite3.Connection) -> None:
+    """Safely add borrowing duration columns and new enhancement tables without losing any existing records."""
+    if _table_exists(conn, "Borrowings"):
+        bcols = _table_cols(conn, "Borrowings")
+        if "requested_duration_days" not in bcols:
+            conn.execute("ALTER TABLE Borrowings ADD COLUMN requested_duration_days INTEGER NOT NULL DEFAULT 14")
+        if "approved_duration_days" not in bcols:
+            conn.execute("ALTER TABLE Borrowings ADD COLUMN approved_duration_days INTEGER")
+        if "approved_date" not in bcols:
+            conn.execute("ALTER TABLE Borrowings ADD COLUMN approved_date TEXT")
+        # Backfill approved_duration_days for already-issued rows that have borrow_date + due_date
+        conn.execute(
+            """
+            UPDATE Borrowings
+            SET approved_duration_days = COALESCE(approved_duration_days, requested_duration_days, 14)
+            WHERE status IN ('Approved', 'Issued', 'Borrowed', 'Returned') AND approved_duration_days IS NULL
+            """
+        )
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS Extension_Requests (
+            extension_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            borrowing_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            original_due_date TEXT NOT NULL,
+            requested_days INTEGER NOT NULL CHECK (requested_days >= 1 AND requested_days <= 30),
+            requested_due_date TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected')),
+            librarian_notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            reviewed_at TEXT,
+            FOREIGN KEY (borrowing_id) REFERENCES Borrowings(borrowing_id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_single_pending
+            ON Extension_Requests(borrowing_id) WHERE status = 'Pending';
+        CREATE INDEX IF NOT EXISTS idx_ext_user ON Extension_Requests(user_id);
+        CREATE INDEX IF NOT EXISTS idx_ext_status ON Extension_Requests(status);
+
+        CREATE TABLE IF NOT EXISTS Notifications (
+            notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            borrowing_id INTEGER,
+            notif_type TEXT NOT NULL,
+            due_date_snapshot TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE,
+            FOREIGN KEY (borrowing_id) REFERENCES Borrowings(borrowing_id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_notif_unique_reminder
+            ON Notifications(user_id, COALESCE(borrowing_id, 0), notif_type, due_date_snapshot)
+            WHERE notif_type IN ('reminder_3d', 'reminder_2d', 'reminder_0d', 'overdue');
+        CREATE INDEX IF NOT EXISTS idx_notif_user ON Notifications(user_id);
+        CREATE INDEX IF NOT EXISTS idx_notif_read ON Notifications(is_read);
+
+        CREATE TABLE IF NOT EXISTS Lost_Book_Reports (
+            report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            borrowing_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            book_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Submitted'
+                CHECK (status IN ('Submitted', 'Under Review', 'Action Required', 'Resolved')),
+            librarian_response TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (borrowing_id) REFERENCES Borrowings(borrowing_id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES Users(user_id) ON DELETE CASCADE,
+            FOREIGN KEY (book_id) REFERENCES Books(book_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_lost_user ON Lost_Book_Reports(user_id);
+        CREATE INDEX IF NOT EXISTS idx_lost_status ON Lost_Book_Reports(status);
+
+        CREATE TABLE IF NOT EXISTS Email_Log (
+            email_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recipient_email TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            email_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            detail TEXT DEFAULT '',
+            borrowing_id INTEGER,
+            dedup_key TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (borrowing_id) REFERENCES Borrowings(borrowing_id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_email_log_type ON Email_Log(email_type);
+        """
+    )
+    ecols = _table_cols(conn, "Email_Log")
+    if "dedup_key" not in ecols:
+        conn.execute("ALTER TABLE Email_Log ADD COLUMN dedup_key TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_log_dedup ON Email_Log(dedup_key) WHERE dedup_key IS NOT NULL AND status = 'sent'"
+    )
 
 
 def _rebuild_books_table_if_needed(conn: sqlite3.Connection) -> None:
@@ -597,6 +711,7 @@ def init_database() -> None:
         _ensure_users_username_column(conn)
         _rebuild_books_table_if_needed(conn)
         _rebuild_borrowings_table_if_needed(conn)
+        _ensure_enhancement_schema(conn)
         _migrate_to_cse_catalog(conn)
         _migrate_cse_exchange_listings(conn)
 
@@ -633,13 +748,18 @@ def create_admin_interactive() -> None:
 
     conn = get_connection()
     try:
+        existing_admin = conn.execute("SELECT user_id, email FROM Users WHERE role = 'admin' LIMIT 1").fetchone()
+        if existing_admin and existing_admin["email"].lower() != email:
+            print(Config.SINGLE_LIBRARIAN_MESSAGE)
+            print(f"Existing librarian account email: {existing_admin['email']}")
+            sys.exit(1)
         existing = conn.execute("SELECT user_id FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
         if existing:
             conn.execute(
                 "UPDATE Users SET full_name=?, username=?, phone=?, password_hash=?, role='admin' WHERE user_id=?",
                 (full_name, username, phone, _hash_password(password), existing["user_id"]),
             )
-            print(f"Updated librarian account '{email}'.")
+            print(f"Updated existing librarian account '{email}'.")
         else:
             conn.execute(
                 "INSERT INTO Users (full_name, email, username, phone, password_hash, role) VALUES (?, ?, ?, ?, ?, 'admin')",

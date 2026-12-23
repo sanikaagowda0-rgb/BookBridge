@@ -190,14 +190,14 @@ p {
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 22px;
+  gap: 16px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
 .nav-links a {
-  font-size: 0.88rem;
+  font-size: 0.85rem;
   font-weight: 500;
   color: var(--ink-soft);
   white-space: nowrap;
@@ -1970,3 +1970,260 @@ p {
     padding: 0 16px;
   }
 }
+
+/* ==========================================================================
+   BookBridge Enhancements (Collection Info, Reminders, Overdue, Extensions,
+   Lost Book Reports, Verification & Access Restricted Modal)
+   ========================================================================== */
+
+.modal-backdrop.is-open {
+  display: flex;
+}
+
+.access-modal-card {
+  border-top: 4px solid var(--danger);
+  text-align: center;
+}
+
+.access-modal-badge {
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--danger);
+  background: var(--danger-bg);
+  padding: 4px 10px;
+  border-radius: 4px;
+  margin-bottom: 10px;
+}
+
+.collection-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--gold);
+  border-radius: var(--radius-md);
+  padding: 22px 24px;
+  box-shadow: var(--shadow-xs);
+}
+
+.collection-box-compact {
+  padding: 16px 20px;
+  background: var(--gold-tint);
+}
+
+.collection-box-title {
+  font-family: var(--font-display);
+  font-size: 1.12rem;
+  font-weight: 600;
+  color: var(--forest-deep);
+  margin-bottom: 10px;
+}
+
+.collection-box-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+}
+
+.collection-label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--gold);
+  margin-bottom: 2px;
+}
+
+.collection-value {
+  display: block;
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.collection-note {
+  margin: 10px 0 0;
+  font-size: 0.83rem;
+  color: var(--ink-soft);
+}
+
+.notif-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.notif-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--ivory);
+}
+
+.notif-unread {
+  background: var(--gold-tint);
+  border-left: 3px solid var(--gold);
+}
+
+.notif-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--forest-deep);
+  margin-bottom: 2px;
+}
+
+.notif-msg {
+  font-size: 0.86rem;
+  color: var(--ink);
+}
+
+.notif-meta {
+  font-size: 0.74rem;
+  color: var(--ink-faint);
+  font-family: var(--font-mono);
+  margin-top: 4px;
+}
+
+.notif-count-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #FFFFFF;
+  background: var(--gold);
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+.overdue-badge {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-radius: 4px;
+}
+
+.row-overdue {
+  background: rgba(142, 47, 43, 0.04);
+}
+
+.stacked-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 190px;
+}
+
+.inline-expand summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  justify-content: center;
+  width: 100%;
+}
+
+.inline-expand summary::-webkit-details-marker {
+  display: none;
+}
+
+.expand-form {
+  margin-top: 8px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  gap: 8px;
+}
+
+.ext-preview-line {
+  font-size: 0.82rem;
+  color: var(--forest-deep);
+  background: var(--forest-tint);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.duration-action-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 240px;
+}
+
+.ext-review-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 190px;
+}
+
+.select-compact,
+.input-compact {
+  padding: 5px 8px;
+  font-size: 0.82rem;
+  min-height: 32px;
+}
+
+.textarea-compact {
+  min-height: 62px;
+  padding: 6px 8px;
+  font-size: 0.82rem;
+}
+
+.smtp-note {
+  margin-bottom: 16px;
+  padding: 11px 14px;
+  font-size: 0.86rem;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid rgba(138, 94, 23, 0.28);
+  border-radius: var(--radius-sm);
+}
+
+.inline-resend-box,
+.resend-details {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 0.86rem;
+  color: var(--ink-soft);
+}
+
+.resend-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--forest);
+}
+
+.inline-resend-form {
+  display: flex;
+  gap: 8px;
+}
+
+.inline-resend-form .input {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 680px) {
+  .collection-box-grid {
+    grid-template-columns: 1fr;
+  }
+  .inline-resend-form {
+    flex-direction: column;
+  }
+}
+

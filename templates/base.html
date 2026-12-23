@@ -30,12 +30,17 @@
         {% if current_user and current_user.role == 'admin' %}
           <li><a href="{{ url_for('index') }}" class="{% if request.endpoint == 'index' %}active{% endif %}">Home</a></li>
           <li><a href="{{ url_for('explore') }}" class="{% if request.endpoint in ('explore', 'book_details') %}active{% endif %}">Explore Books</a></li>
-          <li><a href="{{ url_for('exchange') }}" class="{% if request.endpoint in ('exchange', 'list_exchange_book', 'exchange_details') %}active{% endif %}">Book Exchange</a></li>
+          <li><a href="{{ url_for('categories_page') }}" class="{% if request.endpoint == 'categories_page' %}active{% endif %}">Categories</a></li>
+          <li><a href="{{ url_for('exchange') }}" class="{% if request.endpoint in ('exchange', 'exchange_details') %}active{% endif %}">Book Exchange</a></li>
+          <li><a href="{{ url_for('about') }}" class="{% if request.endpoint == 'about' %}active{% endif %}">About Us</a></li>
+          <li><a href="{{ url_for('contact') }}" class="{% if request.endpoint == 'contact' %}active{% endif %}">Contact</a></li>
           <li><a href="{{ url_for('librarian_dashboard') }}" class="{% if request.endpoint == 'librarian_dashboard' %}active{% endif %}">Librarian Dashboard</a></li>
         {% elif current_user %}
           <li><a href="{{ url_for('index') }}" class="{% if request.endpoint == 'index' %}active{% endif %}">Home</a></li>
           <li><a href="{{ url_for('explore') }}" class="{% if request.endpoint in ('explore', 'book_details') %}active{% endif %}">Explore Books</a></li>
+          <li><a href="{{ url_for('borrow_page') }}" class="{% if request.endpoint == 'borrow_page' %}active{% endif %}">Borrow Book</a></li>
           <li><a href="{{ url_for('exchange') }}" class="{% if request.endpoint in ('exchange', 'list_exchange_book', 'exchange_details') %}active{% endif %}">Book Exchange</a></li>
+          <li><a href="{{ url_for('categories_page') }}" class="{% if request.endpoint == 'categories_page' %}active{% endif %}">Categories</a></li>
           <li><a href="{{ url_for('dashboard') }}" class="{% if request.endpoint == 'dashboard' %}active{% endif %}">My Dashboard</a></li>
           <li><a href="{{ url_for('my_library') }}" class="{% if request.endpoint == 'my_library' %}active{% endif %}">My Books</a></li>
           <li><a href="{{ url_for('my_exchange') }}" class="{% if request.endpoint == 'my_exchange' %}active{% endif %}">My Exchange</a></li>
@@ -43,8 +48,9 @@
         {% else %}
           <li><a href="{{ url_for('index') }}" class="{% if request.endpoint == 'index' %}active{% endif %}">Home</a></li>
           <li><a href="{{ url_for('explore') }}" class="{% if request.endpoint in ('explore', 'book_details') %}active{% endif %}">Explore Books</a></li>
+          <li><a href="{{ url_for('borrow_page') }}" class="{% if request.endpoint == 'borrow_page' %}active{% endif %}">Borrow Book</a></li>
           <li><a href="{{ url_for('exchange') }}" class="{% if request.endpoint in ('exchange', 'exchange_details') %}active{% endif %}">Book Exchange</a></li>
-          <li><a href="{{ url_for('index') }}#categories">Categories</a></li>
+          <li><a href="{{ url_for('categories_page') }}" class="{% if request.endpoint == 'categories_page' %}active{% endif %}">Categories</a></li>
           <li><a href="{{ url_for('about') }}" class="{% if request.endpoint == 'about' %}active{% endif %}">About Us</a></li>
           <li><a href="{{ url_for('contact') }}" class="{% if request.endpoint == 'contact' %}active{% endif %}">Contact</a></li>
         {% endif %}
@@ -73,8 +79,11 @@
     <div id="mobileDrawer" class="mobile-drawer">
       <a href="{{ url_for('index') }}">Home</a>
       <a href="{{ url_for('explore') }}">Explore Books</a>
-      <a href="{{ url_for('exchange') }}">Book Exchange</a>
       {% if current_user and current_user.role == 'admin' %}
+        <a href="{{ url_for('categories_page') }}">Categories</a>
+        <a href="{{ url_for('exchange') }}">Book Exchange</a>
+        <a href="{{ url_for('about') }}">About Us</a>
+        <a href="{{ url_for('contact') }}">Contact</a>
         <a href="{{ url_for('librarian_dashboard') }}">Librarian Dashboard</a>
         <div class="drawer-actions">
           <form method="post" action="{{ url_for('logout') }}" style="width:100%">
@@ -83,6 +92,9 @@
           </form>
         </div>
       {% elif current_user %}
+        <a href="{{ url_for('borrow_page') }}">Borrow Book</a>
+        <a href="{{ url_for('exchange') }}">Book Exchange</a>
+        <a href="{{ url_for('categories_page') }}">Categories</a>
         <a href="{{ url_for('dashboard') }}">My Dashboard</a>
         <a href="{{ url_for('my_library') }}">My Books</a>
         <a href="{{ url_for('my_exchange') }}">My Exchange</a>
@@ -94,7 +106,9 @@
           </form>
         </div>
       {% else %}
-        <a href="{{ url_for('index') }}#categories">Categories</a>
+        <a href="{{ url_for('borrow_page') }}">Borrow Book</a>
+        <a href="{{ url_for('exchange') }}">Book Exchange</a>
+        <a href="{{ url_for('categories_page') }}">Categories</a>
         <a href="{{ url_for('about') }}">About Us</a>
         <a href="{{ url_for('contact') }}">Contact</a>
         <a href="{{ url_for('student_login') }}">Student Login</a>
@@ -133,9 +147,9 @@
           <h4>CSE Library</h4>
           <ul>
             <li><a href="{{ url_for('explore') }}">Explore Textbooks</a></li>
-            <li><a href="{{ url_for('index') }}#categories">13 CSE Categories</a></li>
+            <li><a href="{{ url_for('borrow_page') }}">Borrow Book</a></li>
+            <li><a href="{{ url_for('categories_page') }}">13 CSE Categories</a></li>
             <li><a href="{{ url_for('exchange') }}">Book Exchange</a></li>
-            <li><a href="{{ url_for('list_exchange_book') }}">List Your Textbook</a></li>
           </ul>
         </div>
         <div class="footer-col">
@@ -143,8 +157,8 @@
           <ul>
             {% if current_user and current_user.role == 'admin' %}
               <li><a href="{{ url_for('librarian_dashboard') }}">Librarian Dashboard</a></li>
-              <li><a href="{{ url_for('librarian_dashboard', section='availability') }}">Book Availability</a></li>
-              <li><a href="{{ url_for('librarian_dashboard', section='returns') }}">Return Management</a></li>
+              <li><a href="{{ url_for('librarian_dashboard', section='extensions') }}">Extension Requests</a></li>
+              <li><a href="{{ url_for('librarian_dashboard', section='lost-reports') }}">Lost Book Reports</a></li>
             {% elif current_user %}
               <li><a href="{{ url_for('dashboard') }}">My Dashboard</a></li>
               <li><a href="{{ url_for('my_library') }}">My Books</a></li>
@@ -161,17 +175,18 @@
           </ul>
         </div>
         <div class="footer-col">
-          <h4>Platform</h4>
+          <h4>Collection Desk</h4>
           <ul>
+            <li style="font-size:0.84rem;color:rgba(248,245,236,0.78);">{{ collection_location }}</li>
+            <li style="font-size:0.84rem;color:rgba(248,245,236,0.78);">{{ collection_timings }}</li>
             <li><a href="{{ url_for('about') }}">About BookBridge</a></li>
-            <li><a href="{{ url_for('about') }}#institutional">Future College Integration</a></li>
             <li><a href="{{ url_for('contact') }}">Contact</a></li>
           </ul>
         </div>
       </div>
       <div class="footer-bottom">
-        <span>&copy; {{ current_year }} BookBridge — CSE Digital Library &amp; Community Book Exchange.</span>
-        <span>Built with Python, Flask &amp; SQLite.</span>
+        <span>&copy; {{ current_year }} BookBridge — Digital Public Library &amp; Book Exchange System.</span>
+        <span>Cambridge Institute of Technology &middot; Python, Flask &amp; SQLite.</span>
       </div>
     </div>
   </footer>
@@ -186,6 +201,19 @@
       </div>
     </div>
   </div>
+
+  {% if access_restricted_popup %}
+    <div id="accessRestrictedModal" class="modal-backdrop open" data-auto-open="true" role="dialog" aria-modal="true" aria-labelledby="accessModalTitle">
+      <div class="modal-card access-modal-card">
+        <div class="access-modal-badge">College Domain Required</div>
+        <h3 id="accessModalTitle">{{ access_restricted_title or 'ACCESS RESTRICTED!' }}</h3>
+        <p>{{ access_restricted_message }}</p>
+        <div class="modal-actions" style="justify-content:center;">
+          <button type="button" id="accessModalClose" class="btn btn-primary btn-sm">OK, Got It</button>
+        </div>
+      </div>
+    </div>
+  {% endif %}
 
   <script src="{{ url_for('static', filename='js/script.js') }}"></script>
 </body>

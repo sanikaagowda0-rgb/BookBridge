@@ -67,7 +67,42 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   confirmCancel?.addEventListener('click', closeConfirm);
   confirmModal?.addEventListener('click', (e) => { if (e.target === confirmModal) closeConfirm(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeConfirm(); });
+
+  // 4b. Access Restricted Popup Modal (@cambridge.edu.in enforcement)
+  const accessModal = document.getElementById('accessRestrictedModal');
+  const accessClose = document.getElementById('accessModalClose');
+  function closeAccessModal() {
+    accessModal?.classList.remove('open', 'is-open');
+  }
+  accessClose?.addEventListener('click', closeAccessModal);
+  accessModal?.addEventListener('click', (e) => { if (e.target === accessModal) closeAccessModal(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeConfirm();
+      closeAccessModal();
+    }
+  });
+
+  // 4c. Live New Return Date Preview for Extension Requests
+  function updateExtensionPreview(selectEl) {
+    const targetId = selectEl.dataset.previewTarget || '';
+    const previewEl = targetId ? document.getElementById(targetId) : null;
+    const baseStr = (selectEl.dataset.currentDue || '').slice(0, 10);
+    const days = parseInt(selectEl.value, 10);
+    if (!previewEl || !baseStr || Number.isNaN(days)) return;
+    const parts = baseStr.split('-').map(Number);
+    if (parts.length !== 3) return;
+    const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    dt.setUTCDate(dt.getUTCDate() + days);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    previewEl.textContent = `${y}-${m}-${d}`;
+  }
+  document.querySelectorAll('.ext-days-select').forEach((sel) => {
+    updateExtensionPreview(sel);
+    sel.addEventListener('change', () => updateExtensionPreview(sel));
+  });
 
   // 5. Live Search, Filter & Sort on /explore (SQLite /api/books)
   const form = document.getElementById('exploreFilterForm');

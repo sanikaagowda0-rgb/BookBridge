@@ -59,29 +59,59 @@
             <span class="spec-value tabular">{{ book.isbn or '—' }}</span>
           </div>
           <div>
-            <span class="spec-label">Loan Period</span>
-            <span class="spec-value">14 days (librarian-issued)</span>
+            <span class="spec-label">Loan Duration</span>
+            <span class="spec-value">7, 14, 21, or 30 days</span>
           </div>
         </div>
 
-        <div class="action-panel">
-          {% if active_borrowing %}
+        <div class="collection-box collection-box-compact">
+          <div class="collection-box-title">Book Collection Information</div>
+          <div class="collection-box-grid">
+            <div>
+              <span class="collection-label">Collection Location</span>
+              <span class="collection-value">{{ collection_location }}</span>
+            </div>
+            <div>
+              <span class="collection-label">Collection Timings</span>
+              <span class="collection-value">{{ collection_timings }}</span>
+            </div>
+          </div>
+          <p class="collection-note">Physical books are collected and returned in person after librarian approval.</p>
+        </div>
+
+        <div class="action-panel" style="margin-top:18px;">
+          {% if current_user and current_user.role == 'admin' %}
+            <h3>Librarian View</h3>
+            <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Librarian accounts manage catalogue copies and approve student borrow requests rather than submitting personal loan requests.</p>
+            <a href="{{ url_for('librarian_dashboard', section='availability') }}" class="btn btn-primary btn-sm">Manage Availability</a>
+          {% elif active_borrowing %}
             <h3>Active Borrowing Record</h3>
             <p style="margin-bottom:14px;">
               You already have request <strong class="tabular">#{{ active_borrowing.borrowing_id }}</strong>
               with status <strong class="status-text status-{{ active_borrowing.status|lower }}">{{ active_borrowing.status }}</strong>
-              {% if active_borrowing.due_date %} (due <span class="tabular">{{ active_borrowing.due_date }}</span>){% endif %}.
+              {% if active_borrowing.approved_duration_days %} ({{ active_borrowing.approved_duration_days }} days){% elif active_borrowing.requested_duration_days %} ({{ active_borrowing.requested_duration_days }} days requested){% endif %}
+              {% if active_borrowing.due_date %} &middot; due <span class="tabular">{{ active_borrowing.due_date }}</span>{% endif %}.
             </p>
             <a href="{{ url_for('my_library') }}" class="btn btn-primary btn-sm">Open My Books</a>
           {% elif book.available_copies > 0 %}
             {% if current_user %}
               <h3>Request to Borrow</h3>
-              <p style="font-size:0.9rem;color:var(--ink-soft);margin-bottom:14px;">Your request goes to the librarian queue. Once approved and physically issued, it appears under My Books with a 14-day due date.</p>
+              <p style="font-size:0.9rem;color:var(--ink-soft);margin-bottom:14px;">Select your preferred loan duration. The librarian reviews availability and confirms your final approved duration and pickup details by email.</p>
               <form method="post" action="{{ url_for('borrow_book', book_id=book.book_id) }}" class="form-stack">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <div class="field">
-                  <label for="borrowNotes">Notes (optional)</label>
-                  <input id="borrowNotes" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, semester exam prep, or pickup note">
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="borrowDuration">Borrowing Duration *</label>
+                    <select id="borrowDuration" name="duration_days" class="select duration-select" required>
+                      {% for d in allowed_durations %}
+                        <option value="{{ d }}" {% if d == 14 %}selected{% endif %}>{{ d }} days</option>
+                      {% endfor %}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="borrowNotes">Notes (optional)</label>
+                    <input id="borrowNotes" type="text" name="notes" class="input" maxlength="400" placeholder="Course lab, exam prep, or pickup note">
+                  </div>
                 </div>
                 <div>
                   <button type="submit" class="btn btn-primary">Request to Borrow</button>
@@ -89,7 +119,7 @@
               </form>
             {% else %}
               <h3>Ready to Borrow?</h3>
-              <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in with your student account to request this CSE textbook.</p>
+              <p style="font-size:0.92rem;color:var(--ink-soft);margin-bottom:14px;">Sign in with your official <strong>@cambridge.edu.in</strong> student account to request this CSE textbook.</p>
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
                 <a href="{{ url_for('student_login', next=url_for('book_details', book_id=book.book_id)) }}" class="btn btn-primary">Student Login</a>
                 <a href="{{ url_for('student_register', next=url_for('book_details', book_id=book.book_id)) }}" class="btn btn-secondary">Student Register</a>

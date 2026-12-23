@@ -196,4 +196,23 @@
     {% endif %}
   </div>
 </section>
+
+<section class="section">
+  <div class="container">
+    <div class="collection-box">
+      <div class="collection-box-title">Book Collection Information</div>
+      <div class="collection-box-grid">
+        <div>
+          <span class="collection-label">Collection Location</span>
+          <span class="collection-value">{{ collection_location }}</span>
+        </div>
+        <div>
+          <span class="collection-label">Collection Timings</span>
+          <span class="collection-value">{{ collection_timings }}</span>
+        </div>
+      </div>
+      <p class="collection-note">Physical books are collected and returned in person after librarian approval.</p>
+    </div>
+  </div>
+</section>
 {% endblock %}

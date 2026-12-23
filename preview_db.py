@@ -10,9 +10,19 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 
-from backend.auth import hash_password, verify_password
+from backend.auth import (
+    hash_password,
+    is_allowed_student_email,
+    verify_password,
+)
 from backend.config import Config
 from backend.database import compute_availability_status, get_connection, init_database
+from backend.mailer import is_smtp_configured, send_approval_email, send_lost_report_response_email
+from backend.notifications import (
+    clear_future_reminders_for_borrowing,
+    create_notification,
+    sync_due_date_notifications,
+)
 
 with contextlib.redirect_stdout(sys.stderr):
     init_database()
@@ -83,6 +93,26 @@ def compute_category_counts(db: sqlite3.Connection) -> dict:
     return counts
 
 
+def parse_duration(raw_val, default=None):
+    if default is None:
+        default = Config.LOAN_DURATION_DAYS
+    s = str(raw_val if raw_val is not None else default).strip()
+    if s.isdigit() and int(s) in Config.ALLOWED_DURATIONS:
+        return int(s)
+    return None
+
+
+def enrich_book_row(r):
+    d = dict(r)
+    pal = cover_palette(d["title"])
+    d["cover_url"] = cover_url_for(d.get("cover_image", ""))
+    d["palette_bg"] = pal["bg"]
+    d["palette_ink"] = pal["ink"]
+    d["detail_url"] = f"/books/{d['book_id']}"
+    d["borrow_url"] = f"/books/{d['book_id']}"
+    return d
+
+
 def query_books(db: sqlite3.Connection, search="", category="", availability="", sort="az"):
     clauses, params = [], []
     if search:
@@ -111,21 +141,57 @@ def query_books(db: sqlite3.Connection, search="", category="", availability="",
         f"SELECT * FROM Books {where_sql} ORDER BY {order_map.get(sort, 'title ASC')}",
         params,
     ).fetchall()
-    result = []
-    for r in rows:
-        d = dict(r)
-        pal = cover_palette(d["title"])
-        d["cover_url"] = cover_url_for(d.get("cover_image", ""))
-        d["palette_bg"] = pal["bg"]
-        d["palette_ink"] = pal["ink"]
-        d["detail_url"] = f"/books/{d['book_id']}"
-        d["borrow_url"] = f"/books/{d['book_id']}"
-        result.append(d)
-    return result
+    return [enrich_book_row(r) for r in rows]
 
 
 def admin_exists(db: sqlite3.Connection) -> bool:
     return db.execute("SELECT 1 FROM Users WHERE role = 'admin' LIMIT 1").fetchone() is not None
+
+
+def _compute_overdue_flag(due_date: str, today_iso: str):
+    if not due_date:
+        return False, 0
+    try:
+        due_dt = datetime.strptime(due_date[:10], "%Y-%m-%d").date()
+        today_dt = datetime.strptime(today_iso, "%Y-%m-%d").date()
+        delta = (today_dt - due_dt).days
+        return delta > 0, max(0, delta)
+    except ValueError:
+        return False, 0
+
+
+def _collection_info() -> dict:
+    return {
+        "location": Config.COLLECTION_LOCATION,
+        "location_line": Config.COLLECTION_LOCATION_LINE,
+        "timings": Config.COLLECTION_TIMINGS,
+        "timings_line": Config.COLLECTION_TIMINGS_LINE,
+    }
+
+
+def _assert_active_student(db: sqlite3.Connection, uid):
+    if not uid:
+        return None, {"ok": False, "status": 401, "message": "Please sign in with your Cambridge student account."}
+    user = db.execute(
+        "SELECT user_id, full_name, email, role FROM Users WHERE user_id = ?",
+        (int(uid),),
+    ).fetchone()
+    if not user:
+        return None, {"ok": False, "status": 401, "message": "Session expired. Please sign in again."}
+    if user["role"] != "user":
+        return None, {
+            "ok": False,
+            "status": 403,
+            "message": "This action is reserved for students. Please log out of the librarian account first.",
+        }
+    if not is_allowed_student_email(user["email"]):
+        return None, {
+            "ok": False,
+            "status": 403,
+            "access_restricted": True,
+            "message": Config.ACCESS_RESTRICTED_MESSAGE,
+        }
+    return user, None
 
 
 def handle(action: str, payload: dict):
@@ -136,8 +202,19 @@ def handle(action: str, payload: dict):
                 "categories": Config.CATEGORIES,
                 "conditions": list(Config.BOOK_CONDITIONS),
                 "availability_statuses": list(Config.AVAILABILITY_STATUSES),
+                "allowed_durations": list(Config.ALLOWED_DURATIONS),
+                "extension_day_options": list(Config.EXTENSION_DAY_OPTIONS),
+                "max_extension_days": Config.MAX_EXTENSION_DAYS,
+                "lost_report_statuses": list(Config.LOST_REPORT_STATUSES),
+                "allowed_student_domain": Config.ALLOWED_STUDENT_DOMAIN,
+                "collection": _collection_info(),
+                "smtp_configured": is_smtp_configured(),
                 "has_admin": admin_exists(db),
             }
+
+        if action == "sync_notifications":
+            created = sync_due_date_notifications(db)
+            return {"ok": True, "created": created}
 
         if action == "get_user":
             uid = payload.get("user_id")
@@ -155,14 +232,7 @@ def handle(action: str, payload: dict):
             ).fetchall()
             if len(featured) < 8:
                 featured = db.execute("SELECT * FROM Books ORDER BY book_id ASC LIMIT 8").fetchall()
-            featured_list = []
-            for r in featured:
-                d = dict(r)
-                pal = cover_palette(d["title"])
-                d["cover_url"] = cover_url_for(d.get("cover_image", ""))
-                d["palette_bg"] = pal["bg"]
-                d["palette_ink"] = pal["ink"]
-                featured_list.append(d)
+            featured_list = [enrich_book_row(r) for r in featured]
             exchanges = rows_to_list(db.execute(
                 """
                 SELECT el.*, u.full_name AS owner_name
@@ -184,7 +254,16 @@ def handle(action: str, payload: dict):
                 "category_counts": compute_category_counts(db),
                 "stats": stats,
                 "categories": Config.CATEGORIES,
+                "collection": _collection_info(),
                 "has_admin": admin_exists(db),
+            }
+
+        if action == "categories_meta":
+            return {
+                "categories": Config.CATEGORIES,
+                "category_counts": compute_category_counts(db),
+                "total_books": db.execute("SELECT COUNT(*) FROM Books").fetchone()[0],
+                "available_books": db.execute("SELECT COUNT(*) FROM Books WHERE available_copies > 0").fetchone()[0],
             }
 
         if action == "list_books":
@@ -202,26 +281,32 @@ def handle(action: str, payload: dict):
                 "availability_statuses": list(Config.AVAILABILITY_STATUSES),
             }
 
+        if action == "available_books":
+            books = [
+                enrich_book_row(r)
+                for r in db.execute(
+                    "SELECT * FROM Books ORDER BY CASE WHEN available_copies > 0 THEN 0 ELSE 1 END, title ASC"
+                ).fetchall()
+            ]
+            return {
+                "books": books,
+                "allowed_durations": list(Config.ALLOWED_DURATIONS),
+                "collection": _collection_info(),
+            }
+
         if action == "book_details":
             bid = int(payload["book_id"])
             book = row_to_dict(db.execute("SELECT * FROM Books WHERE book_id = ?", (bid,)).fetchone())
             if not book:
                 return {"error": "not_found", "status": 404}
-            pal = cover_palette(book["title"])
-            book["cover_url"] = cover_url_for(book.get("cover_image", ""))
-            book["palette_bg"] = pal["bg"]
-            book["palette_ink"] = pal["ink"]
-            related = []
-            for r in db.execute(
-                "SELECT * FROM Books WHERE category = ? AND book_id != ? ORDER BY title ASC LIMIT 4",
-                (book["category"], bid),
-            ).fetchall():
-                d = dict(r)
-                p = cover_palette(d["title"])
-                d["cover_url"] = cover_url_for(d.get("cover_image", ""))
-                d["palette_bg"] = p["bg"]
-                d["palette_ink"] = p["ink"]
-                related.append(d)
+            book = enrich_book_row(book)
+            related = [
+                enrich_book_row(r)
+                for r in db.execute(
+                    "SELECT * FROM Books WHERE category = ? AND book_id != ? ORDER BY title ASC LIMIT 4",
+                    (book["category"], bid),
+                ).fetchall()
+            ]
             active_borrowing = None
             uid = payload.get("user_id")
             if uid:
@@ -233,13 +318,29 @@ def handle(action: str, payload: dict):
                     """,
                     (bid, int(uid)),
                 ).fetchone())
-            return {"book": book, "related_books": related, "active_borrowing": active_borrowing}
+            return {
+                "book": book,
+                "related_books": related,
+                "active_borrowing": active_borrowing,
+                "allowed_durations": list(Config.ALLOWED_DURATIONS),
+                "collection": _collection_info(),
+            }
 
         if action == "borrow_book":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in to borrow a textbook."}
-            bid = int(payload["book_id"])
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            bid_raw = str(payload.get("book_id") or "").strip()
+            if not bid_raw.isdigit():
+                return {"ok": False, "status": 400, "message": "Please select a valid CSE textbook."}
+            bid = int(bid_raw)
+            duration_days = parse_duration(payload.get("duration_days"))
+            if duration_days is None:
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "message": "Please select a valid borrowing duration (7, 14, 21, or 30 days).",
+                }
             notes = (payload.get("notes") or "").strip()[:400]
             db.execute("BEGIN IMMEDIATE")
             book = db.execute(
@@ -258,7 +359,7 @@ def handle(action: str, payload: dict):
                 WHERE book_id = ? AND user_id = ? AND status IN ('Pending', 'Approved', 'Issued', 'Borrowed')
                 LIMIT 1
                 """,
-                (bid, int(uid)),
+                (bid, int(student["user_id"])),
             ).fetchone()
             if dup:
                 db.execute("ROLLBACK")
@@ -269,15 +370,147 @@ def handle(action: str, payload: dict):
                 }
             today = datetime.now().strftime("%Y-%m-%d")
             cur = db.execute(
-                "INSERT INTO Borrowings (user_id, book_id, request_date, status, notes) VALUES (?, ?, ?, 'Pending', ?)",
-                (int(uid), bid, today, notes),
+                """
+                INSERT INTO Borrowings (
+                    user_id, book_id, request_date, requested_duration_days, status, notes
+                ) VALUES (?, ?, ?, ?, 'Pending', ?)
+                """,
+                (int(student["user_id"]), bid, today, duration_days, notes),
             )
             db.execute("COMMIT")
             return {
                 "ok": True,
                 "borrowing_id": cur.lastrowid,
-                "message": f"Borrow request #{cur.lastrowid} submitted for '{book['title']}'. The librarian will review availability before approving and issuing it (14-day loan).",
+                "requested_duration_days": duration_days,
+                "message": (
+                    f"Borrow request #{cur.lastrowid} submitted for '{book['title']}' "
+                    f"({duration_days} days requested). Please wait for librarian approval before collecting at the library."
+                ),
             }
+
+        if action == "request_extension":
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            brid_raw = str(payload.get("borrowing_id") or "").strip()
+            if not brid_raw.isdigit():
+                return {"ok": False, "status": 400, "message": "Invalid borrowing record."}
+            brid = int(brid_raw)
+            days_raw = str(payload.get("additional_days") or "").strip()
+            if not days_raw.isdigit() or not (1 <= int(days_raw) <= Config.MAX_EXTENSION_DAYS):
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "message": f"Additional days must be between 1 and {Config.MAX_EXTENSION_DAYS}.",
+                }
+            additional_days = int(days_raw)
+            reason = (payload.get("reason") or "").strip()[:500]
+            if len(reason) < 5:
+                return {"ok": False, "status": 400, "message": "Please provide a brief reason for your extension request."}
+            db.execute("BEGIN IMMEDIATE")
+            br = db.execute(
+                """
+                SELECT br.*, b.title
+                FROM Borrowings br JOIN Books b ON b.book_id = br.book_id
+                WHERE br.borrowing_id = ? AND br.user_id = ?
+                """,
+                (brid, int(student["user_id"])),
+            ).fetchone()
+            if not br:
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 404, "message": "Borrowing record not found."}
+            if br["status"] not in ("Issued", "Borrowed"):
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 400, "message": "Extensions can only be requested for currently issued books."}
+            dup = db.execute(
+                "SELECT 1 FROM Extension_Requests WHERE borrowing_id = ? AND status = 'Pending' LIMIT 1",
+                (brid,),
+            ).fetchone()
+            if dup:
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 400, "message": "You already have a pending extension request for this book."}
+            base_due = br["due_date"] or datetime.now().strftime("%Y-%m-%d")
+            try:
+                base_dt = datetime.strptime(base_due[:10], "%Y-%m-%d").date()
+            except ValueError:
+                base_dt = datetime.now().date()
+            requested_new_due = (base_dt + timedelta(days=additional_days)).strftime("%Y-%m-%d")
+            try:
+                cur = db.execute(
+                    """
+                    INSERT INTO Extension_Requests (
+                        borrowing_id, user_id, original_due_date, requested_days,
+                        requested_due_date, reason, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'Pending')
+                    """,
+                    (brid, int(student["user_id"]), base_dt.strftime("%Y-%m-%d"), additional_days, requested_new_due, reason),
+                )
+                db.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 400, "message": "A pending extension request already exists for this book."}
+            return {
+                "ok": True,
+                "extension_id": cur.lastrowid,
+                "requested_due_date": requested_new_due,
+                "message": f"Extension request submitted for '{br['title']}' (+{additional_days} days; requested return {requested_new_due}).",
+            }
+
+        if action == "report_lost_book":
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            brid_raw = str(payload.get("borrowing_id") or "").strip()
+            if not brid_raw.isdigit():
+                return {"ok": False, "status": 400, "message": "Invalid borrowing record."}
+            brid = int(brid_raw)
+            description = (payload.get("description") or payload.get("explanation") or "").strip()[:1200]
+            if len(description) < 8:
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "message": "Please describe how the book was lost (at least 8 characters).",
+                }
+            br = db.execute(
+                "SELECT br.*, b.title FROM Borrowings br JOIN Books b ON b.book_id = br.book_id WHERE br.borrowing_id = ? AND br.user_id = ?",
+                (brid, int(student["user_id"])),
+            ).fetchone()
+            if not br:
+                return {"ok": False, "status": 404, "message": "Borrowing record not found."}
+            if br["status"] not in ("Issued", "Borrowed"):
+                return {"ok": False, "status": 400, "message": "Only currently issued books can be reported lost."}
+            cur = db.execute(
+                """
+                INSERT INTO Lost_Book_Reports (borrowing_id, user_id, book_id, description, status)
+                VALUES (?, ?, ?, ?, 'Submitted')
+                """,
+                (brid, int(student["user_id"]), br["book_id"], description),
+            )
+            create_notification(
+                db,
+                user_id=int(student["user_id"]),
+                notif_type="lost_report_submitted",
+                title=f"Lost Book Report Received: {br['title']}",
+                message="Your lost book report has been submitted to the librarian for review.",
+                borrowing_id=brid,
+                due_date_snapshot=f"lost-{cur.lastrowid}",
+            )
+            return {
+                "ok": True,
+                "report_id": cur.lastrowid,
+                "message": f"Lost book report submitted for '{br['title']}'. The librarian will review it and reply in your dashboard.",
+            }
+
+        if action == "mark_notification_read":
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            nid = int(payload["notification_id"])
+            db.execute(
+                "UPDATE Notifications SET is_read = 1 WHERE notification_id = ? AND user_id = ?",
+                (nid, int(student["user_id"])),
+            )
+            return {"ok": True, "message": "Notification marked as read."}
 
         if action == "exchange_list":
             q = (payload.get("q") or "").strip()
@@ -316,9 +549,10 @@ def handle(action: str, payload: dict):
             return {"listings": items, "categories": Config.CATEGORIES, "conditions": list(Config.BOOK_CONDITIONS)}
 
         if action == "exchange_create":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in to list a textbook."}
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid = int(student["user_id"])
             title = (payload.get("title") or "").strip()
             author = (payload.get("author") or "").strip()
             category = (payload.get("category") or "").strip()
@@ -335,8 +569,8 @@ def handle(action: str, payload: dict):
             if payload.get("image_name") and payload.get("image_b64"):
                 try:
                     image = save_upload_b64(payload["image_name"], payload["image_b64"])
-                except ValueError as err:
-                    return {"ok": False, "status": 400, "message": str(err)}
+                except ValueError as err_img:
+                    return {"ok": False, "status": 400, "message": str(err_img)}
             cur = db.execute(
                 """
                 INSERT INTO Exchange_Listings (
@@ -344,7 +578,7 @@ def handle(action: str, payload: dict):
                     condition, preferred_exchange, image, status
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Available')
                 """,
-                (int(uid), title[:180], author[:140], category[:80], description[:1500], condition, preferred, image),
+                (uid, title[:180], author[:140], category[:80], description[:1500], condition, preferred, image),
             )
             return {"ok": True, "listing_id": cur.lastrowid, "message": f"Listed '{title}' on the CSE Book Exchange."}
 
@@ -380,9 +614,10 @@ def handle(action: str, payload: dict):
             return {"listing": listing, "my_listings": my_listings, "existing_request": existing_request}
 
         if action == "exchange_request":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in to request an exchange."}
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid = int(student["user_id"])
             lid = int(payload["listing_id"])
             listing = db.execute(
                 "SELECT el.*, u.full_name AS owner_name FROM Exchange_Listings el JOIN Users u ON u.user_id = el.user_id WHERE el.listing_id = ?",
@@ -390,7 +625,7 @@ def handle(action: str, payload: dict):
             ).fetchone()
             if not listing or listing["status"] == "Removed":
                 return {"ok": False, "status": 404, "message": "Listing not found."}
-            if int(listing["user_id"]) == int(uid):
+            if int(listing["user_id"]) == uid:
                 return {"ok": False, "status": 400, "message": "You cannot request an exchange for your own book listing."}
             if listing["status"] != "Available":
                 return {"ok": False, "status": 400, "message": "This textbook is no longer available for exchange."}
@@ -400,26 +635,26 @@ def handle(action: str, payload: dict):
             if offered_id is not None:
                 owned = db.execute(
                     "SELECT 1 FROM Exchange_Listings WHERE listing_id = ? AND user_id = ? AND status = 'Available'",
-                    (offered_id, int(uid)),
+                    (offered_id, uid),
                 ).fetchone()
                 if not owned:
                     return {"ok": False, "status": 400, "message": "Please choose one of your own available books to offer."}
             dup = db.execute(
                 "SELECT 1 FROM Exchange_Requests WHERE listing_id = ? AND requester_id = ? AND status IN ('Pending', 'Accepted') LIMIT 1",
-                (lid, int(uid)),
+                (lid, uid),
             ).fetchone()
             if dup:
                 return {"ok": False, "status": 400, "message": "You already have an active exchange request for this listing."}
             cur = db.execute(
                 "INSERT INTO Exchange_Requests (listing_id, requester_id, offered_book_id, message, request_date, status) VALUES (?, ?, ?, ?, ?, 'Pending')",
-                (lid, int(uid), offered_id, message, datetime.now().strftime("%Y-%m-%d")),
+                (lid, uid, offered_id, message, datetime.now().strftime("%Y-%m-%d")),
             )
             return {"ok": True, "request_id": cur.lastrowid, "message": f"Exchange request sent to {listing['owner_name']}. Track it in My Exchange."}
 
         if action == "exchange_report":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in to report a listing."}
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
             lid = int(payload["listing_id"])
             reason = (payload.get("reason") or "Reported for review by student.").strip()[:300]
             row = db.execute("SELECT title FROM Exchange_Listings WHERE listing_id = ?", (lid,)).fetchone()
@@ -429,9 +664,10 @@ def handle(action: str, payload: dict):
             return {"ok": True, "message": "Thank you. This listing has been flagged for librarian review."}
 
         if action == "exchange_respond":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in."}
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid = int(student["user_id"])
             rid = int(payload["request_id"])
             act = (payload.get("action") or "").strip().lower()
             if act not in ("accept", "reject"):
@@ -444,7 +680,7 @@ def handle(action: str, payload: dict):
             if not req:
                 db.execute("ROLLBACK")
                 return {"ok": False, "status": 404, "message": "Request not found."}
-            if int(req["owner_id"]) != int(uid):
+            if int(req["owner_id"]) != uid:
                 db.execute("ROLLBACK")
                 return {"ok": False, "status": 403, "message": "Only the book owner can accept or reject this request."}
             if req["status"] != "Pending":
@@ -462,9 +698,10 @@ def handle(action: str, payload: dict):
             return {"ok": True, "message": msg}
 
         if action == "exchange_confirm":
-            uid = payload.get("user_id")
-            if not uid:
-                return {"ok": False, "status": 401, "message": "Please sign in."}
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid_i = int(student["user_id"])
             rid = int(payload["request_id"])
             db.execute("BEGIN IMMEDIATE")
             req = db.execute(
@@ -474,7 +711,6 @@ def handle(action: str, payload: dict):
             if not req:
                 db.execute("ROLLBACK")
                 return {"ok": False, "status": 404, "message": "Request not found."}
-            uid_i = int(uid)
             if uid_i not in (int(req["owner_id"]), int(req["requester_id"])):
                 db.execute("ROLLBACK")
                 return {"ok": False, "status": 403, "message": "You are not part of this exchange."}
@@ -506,33 +742,83 @@ def handle(action: str, payload: dict):
             if len(full_name) < 2:
                 return {"ok": False, "status": 400, "message": "Please enter your full name."}
             if not EMAIL_RE.match(email):
-                return {"ok": False, "status": 400, "message": "Please enter a valid email address."}
+                return {"ok": False, "status": 400, "message": "Please enter a valid college email address."}
+            if not is_allowed_student_email(email):
+                return {
+                    "ok": False,
+                    "status": 403,
+                    "access_restricted": True,
+                    "title": Config.ACCESS_RESTRICTED_TITLE,
+                    "message": Config.ACCESS_RESTRICTED_MESSAGE,
+                }
             if phone and not PHONE_RE.match(phone):
                 return {"ok": False, "status": 400, "message": "Please enter a valid phone number (7–20 digits)."}
             if len(password) < 8 or password != confirm:
                 return {"ok": False, "status": 400, "message": "Passwords must match and be at least 8 characters long."}
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT user_id, password_hash FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+            existing = db.execute("SELECT user_id, password_hash, role FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
             if existing:
-                if existing["password_hash"] == "!CLAIM_REQUIRED":
-                    db.execute("UPDATE Users SET full_name=?, phone=?, password_hash=? WHERE user_id=?", (full_name[:120], phone[:20], hash_password(password), existing["user_id"]))
+                if existing["password_hash"] == "!CLAIM_REQUIRED" and existing["role"] == "user":
+                    db.execute(
+                        """
+                        UPDATE Users
+                        SET full_name=?, phone=?, password_hash=?
+                        WHERE user_id=?
+                        """,
+                        (full_name[:120], phone[:20], hash_password(password), existing["user_id"]),
+                    )
                     user_id = existing["user_id"]
                 else:
                     db.execute("ROLLBACK")
                     return {"ok": False, "status": 400, "message": "A student account with that email address already exists."}
             else:
-                user_id = db.execute("INSERT INTO Users (full_name, email, phone, password_hash, role) VALUES (?, ?, ?, ?, 'user')", (full_name[:120], email[:160], phone[:20], hash_password(password))).lastrowid
+                cur = db.execute(
+                    """
+                    INSERT INTO Users (full_name, email, phone, password_hash, role)
+                    VALUES (?, ?, ?, ?, 'user')
+                    """,
+                    (full_name[:120], email[:160], phone[:20], hash_password(password)),
+                )
+                user_id = cur.lastrowid
             db.execute("COMMIT")
-            user = row_to_dict(db.execute("SELECT user_id, full_name, email, username, phone, role FROM Users WHERE user_id = ?", (user_id,)).fetchone())
-            return {"ok": True, "user": user, "message": f"Welcome to BookBridge CSE, {full_name}!"}
+            safe_user = row_to_dict(
+                db.execute(
+                    "SELECT user_id, full_name, email, username, phone, role FROM Users WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+            )
+            return {
+                "ok": True,
+                "user": safe_user,
+                "email": email,
+                "message": "Account created successfully! You can now sign in with your @cambridge.edu.in email.",
+            }
 
         if action == "login":
             email = (payload.get("email") or "").strip().lower()
             password = payload.get("password") or ""
-            user = db.execute("SELECT * FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+            if email and not is_allowed_student_email(email):
+                return {
+                    "ok": False,
+                    "status": 403,
+                    "access_restricted": True,
+                    "title": Config.ACCESS_RESTRICTED_TITLE,
+                    "message": Config.ACCESS_RESTRICTED_MESSAGE,
+                }
+            user = db.execute(
+                "SELECT * FROM Users WHERE LOWER(TRIM(email)) = LOWER(?) AND role = 'user'",
+                (email,),
+            ).fetchone()
             if not user or not verify_password(user["password_hash"], password):
                 return {"ok": False, "status": 401, "message": "Invalid student email or password."}
-            safe_user = {"user_id": user["user_id"], "full_name": user["full_name"], "email": user["email"], "username": user["username"], "phone": user["phone"], "role": user["role"]}
+            safe_user = {
+                "user_id": user["user_id"],
+                "full_name": user["full_name"],
+                "email": user["email"],
+                "username": user["username"],
+                "phone": user["phone"],
+                "role": user["role"],
+            }
             return {"ok": True, "user": safe_user, "message": f"Welcome back, {user['full_name']}!"}
 
         if action == "librarian_login":
@@ -544,13 +830,80 @@ def handle(action: str, payload: dict):
             ).fetchone()
             if not user or not verify_password(user["password_hash"], password):
                 return {"ok": False, "status": 401, "message": "Invalid librarian credentials."}
-            safe_user = {"user_id": user["user_id"], "full_name": user["full_name"], "email": user["email"], "username": user["username"], "phone": user["phone"], "role": user["role"]}
+            safe_user = {
+                "user_id": user["user_id"],
+                "full_name": user["full_name"],
+                "email": user["email"],
+                "username": user["username"],
+                "phone": user["phone"],
+                "role": user["role"],
+            }
             return {"ok": True, "user": safe_user, "message": f"Welcome to the Librarian Console, {user['full_name']}."}
 
         if action == "dashboard":
-            uid = int(payload["user_id"])
-            borrowings = rows_to_list(db.execute(
-                "SELECT br.*, b.title, b.author, b.category, b.cover_image FROM Borrowings br JOIN Books b ON b.book_id = br.book_id WHERE br.user_id = ? ORDER BY br.borrowing_id DESC",
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid = int(student["user_id"])
+            sync_due_date_notifications(db)
+            today_iso = datetime.now().strftime("%Y-%m-%d")
+            raw_borrowings = rows_to_list(db.execute(
+                """
+                SELECT br.*, b.title, b.author, b.category, b.cover_image
+                FROM Borrowings br JOIN Books b ON b.book_id = br.book_id
+                WHERE br.user_id = ?
+                ORDER BY br.borrowing_id DESC
+                """,
+                (uid,),
+            ).fetchall())
+            ext_rows = rows_to_list(db.execute(
+                """
+                SELECT er.*, b.title AS book_title
+                FROM Extension_Requests er
+                JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+                JOIN Books b ON b.book_id = br.book_id
+                WHERE er.user_id = ?
+                ORDER BY er.extension_id DESC
+                """,
+                (uid,),
+            ).fetchall())
+            latest_ext_by_br = {}
+            pending_ext_ids = set()
+            for e in ext_rows:
+                if e["borrowing_id"] not in latest_ext_by_br:
+                    latest_ext_by_br[e["borrowing_id"]] = e
+                if e["status"] == "Pending":
+                    pending_ext_ids.add(e["borrowing_id"])
+            borrowings = []
+            for b in raw_borrowings:
+                is_overdue, days_overdue = (
+                    _compute_overdue_flag(b.get("due_date") or "", today_iso)
+                    if b["status"] in ("Issued", "Borrowed")
+                    else (False, 0)
+                )
+                b["is_overdue"] = is_overdue
+                b["days_overdue"] = days_overdue
+                b["has_pending_extension"] = b["borrowing_id"] in pending_ext_ids
+                b["latest_extension"] = latest_ext_by_br.get(b["borrowing_id"])
+                borrowings.append(b)
+            notifications = rows_to_list(db.execute(
+                """
+                SELECT * FROM Notifications
+                WHERE user_id = ?
+                ORDER BY is_read ASC, notification_id DESC
+                LIMIT 30
+                """,
+                (uid,),
+            ).fetchall())
+            unread_notifications = sum(1 for n in notifications if not int(n.get("is_read") or 0))
+            lost_reports = rows_to_list(db.execute(
+                """
+                SELECT lr.*, b.title AS book_title, b.author AS book_author
+                FROM Lost_Book_Reports lr
+                JOIN Books b ON b.book_id = lr.book_id
+                WHERE lr.user_id = ?
+                ORDER BY lr.report_id DESC
+                """,
                 (uid,),
             ).fetchall())
             listings = rows_to_list(db.execute("SELECT * FROM Exchange_Listings WHERE user_id = ? ORDER BY listing_id DESC", (uid,)).fetchall())
@@ -584,13 +937,24 @@ def handle(action: str, payload: dict):
                 "issued_borrowings": [b for b in borrowings if b["status"] in ("Issued", "Borrowed")],
                 "active_borrowings": [b for b in borrowings if b["status"] in ("Pending", "Approved", "Issued", "Borrowed")],
                 "reading_history": [b for b in borrowings if b["status"] == "Returned"],
+                "extension_requests": ext_rows,
+                "notifications": notifications,
+                "unread_notifications": unread_notifications,
+                "lost_reports": lost_reports,
                 "listings": listings,
                 "incoming": incoming,
                 "outgoing": outgoing,
+                "today_iso": today_iso,
+                "extension_day_options": list(Config.EXTENSION_DAY_OPTIONS),
+                "max_extension_days": Config.MAX_EXTENSION_DAYS,
+                "collection": _collection_info(),
             }
 
         if action == "update_profile":
-            uid = int(payload["user_id"])
+            student, err = _assert_active_student(db, payload.get("user_id"))
+            if err:
+                return err
+            uid = int(student["user_id"])
             full_name = (payload.get("full_name") or "").strip()
             phone = (payload.get("phone") or "").strip()
             if len(full_name) < 2:
@@ -622,7 +986,12 @@ def handle(action: str, payload: dict):
 
         if action == "admin_setup":
             if admin_exists(db):
-                return {"ok": False, "status": 403, "locked": True, "message": "A librarian account is already configured."}
+                return {
+                    "ok": False,
+                    "status": 403,
+                    "locked": True,
+                    "message": Config.SINGLE_LIBRARIAN_MESSAGE,
+                }
             full_name = (payload.get("full_name") or "").strip()
             email = (payload.get("email") or "").strip().lower()
             username = (payload.get("username") or "").strip().lower()
@@ -636,30 +1005,51 @@ def handle(action: str, payload: dict):
             db.execute("BEGIN IMMEDIATE")
             if admin_exists(db):
                 db.execute("ROLLBACK")
-                return {"ok": False, "status": 403, "locked": True, "message": "Librarian setup is already complete."}
+                return {
+                    "ok": False,
+                    "status": 403,
+                    "locked": True,
+                    "message": Config.SINGLE_LIBRARIAN_MESSAGE,
+                }
             try:
                 cur = db.execute(
-                    "INSERT INTO Users (full_name, email, username, phone, password_hash, role) VALUES (?, ?, ?, ?, ?, 'admin')",
+                    """
+                    INSERT INTO Users (full_name, email, username, phone, password_hash, role)
+                    VALUES (?, ?, ?, ?, ?, 'admin')
+                    """,
                     (full_name[:120], email[:160], username or None, phone[:20], hash_password(password)),
                 )
                 db.execute("COMMIT")
             except sqlite3.IntegrityError:
                 db.execute("ROLLBACK")
+                if admin_exists(db):
+                    return {"ok": False, "status": 403, "locked": True, "message": Config.SINGLE_LIBRARIAN_MESSAGE}
                 return {"ok": False, "status": 400, "message": "That email or username is already in use."}
             user = row_to_dict(db.execute("SELECT user_id, full_name, email, username, phone, role FROM Users WHERE user_id = ?", (cur.lastrowid,)).fetchone())
-            return {"ok": True, "user": user, "message": "Librarian account created successfully."}
+            return {"ok": True, "user": user, "message": "Single librarian account created successfully."}
 
         if action == "admin_data":
+            sync_due_date_notifications(db)
+            today_iso = datetime.now().strftime("%Y-%m-%d")
             section = (payload.get("section") or "overview").strip()
             q = (payload.get("q") or "").strip()
             edit_id = payload.get("edit_book")
             edit_book = row_to_dict(db.execute("SELECT * FROM Books WHERE book_id = ?", (int(edit_id),)).fetchone()) if edit_id and str(edit_id).isdigit() else None
+            pending_ext_count = db.execute("SELECT COUNT(*) FROM Extension_Requests WHERE status = 'Pending'").fetchone()[0]
+            open_lost_count = db.execute("SELECT COUNT(*) FROM Lost_Book_Reports WHERE status IN ('Submitted', 'Under Review', 'Action Required')").fetchone()[0]
+            overdue_count = db.execute(
+                "SELECT COUNT(*) FROM Borrowings WHERE status IN ('Issued', 'Borrowed') AND due_date IS NOT NULL AND due_date != '' AND due_date < ?",
+                (today_iso,),
+            ).fetchone()[0]
             stats = {
                 "total_books": db.execute("SELECT COUNT(*) FROM Books").fetchone()[0],
                 "available_books": db.execute("SELECT COUNT(*) FROM Books WHERE availability_status IN ('Available', 'Partially Available')").fetchone()[0],
                 "borrowed_books": db.execute("SELECT COALESCE(SUM(borrowed_copies), 0) FROM Books").fetchone()[0],
                 "reserved_books": db.execute("SELECT COALESCE(SUM(reserved_copies), 0) FROM Books").fetchone()[0],
                 "pending_borrow_requests": db.execute("SELECT COUNT(*) FROM Borrowings WHERE status = 'Pending'").fetchone()[0],
+                "pending_extensions": pending_ext_count,
+                "open_lost_reports": open_lost_count,
+                "overdue_books": overdue_count,
                 "registered_students": db.execute("SELECT COUNT(*) FROM Users WHERE role = 'user'").fetchone()[0],
                 "active_exchange_listings": db.execute("SELECT COUNT(*) FROM Exchange_Listings WHERE status = 'Available'").fetchone()[0],
                 "pending_exchange_requests": db.execute("SELECT COUNT(*) FROM Exchange_Requests WHERE status = 'Pending'").fetchone()[0],
@@ -669,7 +1059,7 @@ def handle(action: str, payload: dict):
             books = rows_to_list(db.execute("SELECT * FROM Books ORDER BY book_id ASC").fetchall())
             if q and section in ("issued", "returns"):
                 like = f"%{q}%"
-                issued_books = rows_to_list(db.execute(
+                raw_issued = rows_to_list(db.execute(
                     """
                     SELECT br.*, b.title, b.author, b.category, u.full_name AS student_name, u.email AS student_email
                     FROM Borrowings br JOIN Books b ON b.book_id = br.book_id JOIN Users u ON u.user_id = br.user_id
@@ -679,7 +1069,7 @@ def handle(action: str, payload: dict):
                     (like, like),
                 ).fetchall())
             else:
-                issued_books = rows_to_list(db.execute(
+                raw_issued = rows_to_list(db.execute(
                     """
                     SELECT br.*, b.title, b.author, b.category, u.full_name AS student_name, u.email AS student_email
                     FROM Borrowings br JOIN Books b ON b.book_id = br.book_id JOIN Users u ON u.user_id = br.user_id
@@ -687,6 +1077,13 @@ def handle(action: str, payload: dict):
                     ORDER BY br.due_date ASC, br.borrowing_id DESC
                     """
                 ).fetchall())
+            issued_books = []
+            for row in raw_issued:
+                is_ov, days_ov = _compute_overdue_flag(row.get("due_date") or "", today_iso)
+                row["is_overdue"] = is_ov
+                row["days_overdue"] = days_ov
+                issued_books.append(row)
+            overdue_books = [r for r in issued_books if r["is_overdue"]]
             borrowings = rows_to_list(db.execute(
                 """
                 SELECT br.*, b.title, b.author, b.available_copies, b.total_copies,
@@ -697,6 +1094,32 @@ def handle(action: str, payload: dict):
                 END, br.borrowing_id DESC
                 """
             ).fetchall())
+            extension_requests = rows_to_list(db.execute(
+                """
+                SELECT er.*, br.status AS borrowing_status, br.due_date AS current_borrowing_due,
+                       b.title AS book_title, u.full_name AS student_name, u.email AS student_email
+                FROM Extension_Requests er
+                JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+                JOIN Books b ON b.book_id = br.book_id
+                JOIN Users u ON u.user_id = er.user_id
+                ORDER BY CASE er.status WHEN 'Pending' THEN 0 ELSE 1 END, er.extension_id DESC
+                """
+            ).fetchall())
+            lost_reports = rows_to_list(db.execute(
+                """
+                SELECT lr.*, b.title AS book_title, b.author AS book_author,
+                       br.due_date AS due_date, br.status AS borrowing_status,
+                       u.full_name AS student_name, u.email AS student_email
+                FROM Lost_Book_Reports lr
+                JOIN Books b ON b.book_id = lr.book_id
+                JOIN Borrowings br ON br.borrowing_id = lr.borrowing_id
+                JOIN Users u ON u.user_id = lr.user_id
+                ORDER BY CASE lr.status
+                    WHEN 'Submitted' THEN 0 WHEN 'Under Review' THEN 1 WHEN 'Action Required' THEN 2 ELSE 3
+                END, lr.report_id DESC
+                """
+            ).fetchall())
+            email_logs = rows_to_list(db.execute("SELECT * FROM Email_Log ORDER BY email_id DESC LIMIT 40").fetchall())
             exchange_listings = rows_to_list(db.execute(
                 "SELECT el.*, u.full_name AS owner_name, u.email AS owner_email FROM Exchange_Listings el JOIN Users u ON u.user_id = el.user_id ORDER BY el.is_reported DESC, el.listing_id DESC"
             ).fetchall())
@@ -739,11 +1162,19 @@ def handle(action: str, payload: dict):
                 "edit_book": edit_book,
                 "borrowings": borrowings,
                 "issued_books": issued_books,
+                "overdue_books": overdue_books,
+                "extension_requests": extension_requests,
+                "lost_reports": lost_reports,
+                "email_logs": email_logs,
                 "exchange_listings": exchange_listings,
                 "exchange_requests": exchange_requests,
                 "students": students,
                 "messages": messages,
                 "categories": Config.CATEGORIES,
+                "allowed_durations": list(Config.ALLOWED_DURATIONS),
+                "lost_report_statuses": list(Config.LOST_REPORT_STATUSES),
+                "smtp_configured": is_smtp_configured(),
+                "today_iso": today_iso,
                 "category_counts": compute_category_counts(db),
                 "status_breakdown": status_breakdown,
                 "borrow_status_breakdown": borrow_status_breakdown,
@@ -769,8 +1200,8 @@ def handle(action: str, payload: dict):
             if payload.get("cover_name") and payload.get("cover_b64"):
                 try:
                     cover_image = save_upload_b64(payload["cover_name"], payload["cover_b64"])
-                except ValueError as err:
-                    return {"ok": False, "status": 400, "message": str(err)}
+                except ValueError as err_img:
+                    return {"ok": False, "status": 400, "message": str(err_img)}
             status = compute_availability_status(total_copies, total_copies, 0, 0)
             cur = db.execute(
                 """
@@ -813,8 +1244,8 @@ def handle(action: str, payload: dict):
             if payload.get("cover_name") and payload.get("cover_b64"):
                 try:
                     cover_image = save_upload_b64(payload["cover_name"], payload["cover_b64"])
-                except ValueError as err:
-                    return {"ok": False, "status": 400, "message": str(err)}
+                except ValueError as err_img:
+                    return {"ok": False, "status": 400, "message": str(err_img)}
             new_avail = new_total - committed
             status = compute_availability_status(new_avail, new_total, int(existing["reserved_copies"]), int(existing["borrowed_copies"]))
             db.execute(
@@ -867,10 +1298,16 @@ def handle(action: str, payload: dict):
                 return {"ok": False, "status": 400, "message": "Invalid action."}
             today = datetime.now()
             today_iso = today.strftime("%Y-%m-%d")
-            due_iso = (today + timedelta(days=Config.LOAN_DURATION_DAYS)).strftime("%Y-%m-%d")
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT br.*, b.title, b.total_copies, b.available_copies, b.reserved_copies, b.borrowed_copies FROM Borrowings br JOIN Books b ON b.book_id = br.book_id WHERE br.borrowing_id = ?",
+                """
+                SELECT br.*, b.title, b.total_copies, b.available_copies, b.reserved_copies, b.borrowed_copies,
+                       u.full_name AS student_name, u.email AS student_email
+                FROM Borrowings br
+                JOIN Books b ON b.book_id = br.book_id
+                JOIN Users u ON u.user_id = br.user_id
+                WHERE br.borrowing_id = ?
+                """,
                 (brid,),
             ).fetchone()
             if not row:
@@ -879,6 +1316,10 @@ def handle(action: str, payload: dict):
             bid = row["book_id"]
             avail, resv, brwd, total = int(row["available_copies"]), int(row["reserved_copies"]), int(row["borrowed_copies"]), int(row["total_copies"])
             st = row["status"]
+            default_dur = int(row["approved_duration_days"] or row["requested_duration_days"] or Config.LOAN_DURATION_DAYS)
+            approved_dur = parse_duration(payload.get("approved_duration_days"), default=default_dur) or default_dur
+            due_iso = (today + timedelta(days=approved_dur)).strftime("%Y-%m-%d")
+            mail_result = None
             if act == "approve":
                 if st != "Pending":
                     db.execute("ROLLBACK")
@@ -889,13 +1330,57 @@ def handle(action: str, payload: dict):
                 new_avail, new_resv = avail - 1, resv + 1
                 bst = compute_availability_status(new_avail, total, new_resv, brwd)
                 db.execute("UPDATE Books SET available_copies=?, reserved_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_resv, bst, bid))
-                db.execute("UPDATE Borrowings SET status='Approved', admin_notes='Approved; ready for issue.' WHERE borrowing_id=?", (brid,))
-                msg = f"Approved borrowing request #{brid}."
+                db.execute(
+                    """
+                    UPDATE Borrowings
+                    SET status='Approved', approved_duration_days=?, approved_date=?, due_date=?,
+                        admin_notes=?
+                    WHERE borrowing_id=?
+                    """,
+                    (
+                        approved_dur,
+                        today_iso,
+                        due_iso,
+                        f"Approved for {approved_dur} days. Ready for physical collection.",
+                        brid,
+                    ),
+                )
+                create_notification(
+                    db,
+                    user_id=row["user_id"],
+                    notif_type="borrow_approved",
+                    title=f"Request Approved: {row['title']}",
+                    message=(
+                        f"Approved for {approved_dur} days (expected due date {due_iso}). "
+                        f"Collect at {Config.COLLECTION_LOCATION} ({Config.COLLECTION_TIMINGS})."
+                    ),
+                    borrowing_id=brid,
+                    due_date_snapshot=due_iso,
+                )
+                db.execute("COMMIT")
+                mail_result = send_approval_email(
+                    db,
+                    student_email=row["student_email"],
+                    student_name=row["student_name"],
+                    book_title=row["title"],
+                    approved_duration_days=approved_dur,
+                    due_date=due_iso,
+                    borrowing_id=brid,
+                )
+                email_note = " Approval email sent." if mail_result["sent"] else f" ({mail_result['message']})"
+                return {
+                    "ok": True,
+                    "approved_duration_days": approved_dur,
+                    "due_date": due_iso,
+                    "email_status": mail_result["status"],
+                    "message": f"Approved borrowing request #{brid} for {approved_dur} days (expected due {due_iso}).{email_note}",
+                }
             elif act == "issue":
                 if st not in ("Approved", "Pending"):
                     db.execute("ROLLBACK")
                     return {"ok": False, "status": 400, "message": "Only Approved or Pending requests can be issued."}
-                if st == "Pending":
+                was_pending = st == "Pending"
+                if was_pending:
                     if avail <= 0:
                         db.execute("ROLLBACK")
                         return {"ok": False, "status": 400, "message": "No physical copies available to issue."}
@@ -904,8 +1389,37 @@ def handle(action: str, payload: dict):
                     new_avail, new_resv, new_brwd = avail, max(0, resv - 1), brwd + 1
                 bst = compute_availability_status(new_avail, total, new_resv, new_brwd)
                 db.execute("UPDATE Books SET available_copies=?, reserved_copies=?, borrowed_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_resv, new_brwd, bst, bid))
-                db.execute("UPDATE Borrowings SET status='Issued', borrow_date=?, due_date=?, admin_notes='Issued (14-day loan).' WHERE borrowing_id=?", (today_iso, due_iso, brid))
-                msg = f"Issued '{row['title']}' (due {due_iso})."
+                db.execute(
+                    """
+                    UPDATE Borrowings
+                    SET status='Issued', borrow_date=?, approved_date=COALESCE(approved_date, ?),
+                        approved_duration_days=?, due_date=?, admin_notes=?
+                    WHERE borrowing_id=?
+                    """,
+                    (today_iso, today_iso, approved_dur, due_iso, f"Issued ({approved_dur}-day loan).", brid),
+                )
+                db.execute("COMMIT")
+                sync_due_date_notifications(db)
+                if was_pending:
+                    mail_result = send_approval_email(
+                        db,
+                        student_email=row["student_email"],
+                        student_name=row["student_name"],
+                        book_title=row["title"],
+                        approved_duration_days=approved_dur,
+                        due_date=due_iso,
+                        borrowing_id=brid,
+                    )
+                    email_note = " Approval email sent." if mail_result["sent"] else f" ({mail_result['message']})"
+                else:
+                    email_note = ""
+                return {
+                    "ok": True,
+                    "approved_duration_days": approved_dur,
+                    "due_date": due_iso,
+                    "email_status": mail_result["status"] if mail_result else None,
+                    "message": f"Issued '{row['title']}' for {approved_dur} days (due {due_iso}).{email_note}",
+                }
             elif act == "return":
                 if st not in ("Issued", "Borrowed"):
                     db.execute("ROLLBACK")
@@ -915,7 +1429,9 @@ def handle(action: str, payload: dict):
                 bst = compute_availability_status(new_avail, total, resv, new_brwd)
                 db.execute("UPDATE Books SET available_copies=?, borrowed_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_brwd, bst, bid))
                 db.execute("UPDATE Borrowings SET status='Returned', return_date=?, admin_notes='Returned and verified.' WHERE borrowing_id=?", (today_iso, brid))
-                msg = f"Marked '{row['title']}' as Returned."
+                clear_future_reminders_for_borrowing(db, brid, row["due_date"])
+                db.execute("COMMIT")
+                return {"ok": True, "message": f"Marked '{row['title']}' as Returned."}
             else:
                 if st not in ("Pending", "Approved"):
                     db.execute("ROLLBACK")
@@ -925,9 +1441,155 @@ def handle(action: str, payload: dict):
                     bst = compute_availability_status(new_avail, total, new_resv, brwd)
                     db.execute("UPDATE Books SET available_copies=?, reserved_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_resv, bst, bid))
                 db.execute("UPDATE Borrowings SET status='Rejected', admin_notes='Rejected by librarian.' WHERE borrowing_id=?", (brid,))
-                msg = f"Rejected borrowing request #{brid}."
-            db.execute("COMMIT")
-            return {"ok": True, "message": msg}
+                db.execute("COMMIT")
+                return {"ok": True, "message": f"Rejected borrowing request #{brid}."}
+
+        if action == "admin_review_extension":
+            ext_id = int(payload["extension_id"])
+            act = (payload.get("action") or "").strip().lower()
+            librarian_notes = (payload.get("librarian_notes") or payload.get("librarian_note") or "").strip()[:400]
+            if act not in ("approve", "reject"):
+                return {"ok": False, "status": 400, "message": "Invalid extension action."}
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            db.execute("BEGIN IMMEDIATE")
+            ext = db.execute(
+                """
+                SELECT er.*, br.due_date, br.approved_duration_days, br.requested_duration_days,
+                       br.status AS br_status, b.title AS book_title
+                FROM Extension_Requests er
+                JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+                JOIN Books b ON b.book_id = br.book_id
+                WHERE er.extension_id = ?
+                """,
+                (ext_id,),
+            ).fetchone()
+            if not ext:
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 404, "message": "Extension request not found."}
+            if ext["status"] != "Pending":
+                db.execute("ROLLBACK")
+                return {"ok": False, "status": 400, "message": f"This extension request is already {ext['status']}."}
+            if act == "approve":
+                if ext["br_status"] not in ("Issued", "Borrowed"):
+                    db.execute("ROLLBACK")
+                    return {"ok": False, "status": 400, "message": "Cannot approve extension for a book that is no longer issued."}
+                old_due = (ext["due_date"] or ext["original_due_date"] or datetime.now().strftime("%Y-%m-%d"))[:10]
+                try:
+                    base_dt = datetime.strptime(old_due, "%Y-%m-%d").date()
+                except ValueError:
+                    base_dt = datetime.now().date()
+                req_days = int(ext["requested_days"])
+                new_due = (base_dt + timedelta(days=req_days)).strftime("%Y-%m-%d")
+                prev_dur = int(ext["approved_duration_days"] or ext["requested_duration_days"] or Config.LOAN_DURATION_DAYS)
+                new_dur = prev_dur + req_days
+                db.execute(
+                    "UPDATE Borrowings SET due_date = ?, approved_duration_days = ?, admin_notes = ? WHERE borrowing_id = ?",
+                    (new_due, new_dur, f"Extension approved (+{req_days} days); new due date {new_due}.", ext["borrowing_id"]),
+                )
+                db.execute(
+                    "UPDATE Extension_Requests SET status = 'Approved', librarian_notes = ?, reviewed_at = ? WHERE extension_id = ?",
+                    (librarian_notes or "Approved by librarian.", now_str, ext_id),
+                )
+                clear_future_reminders_for_borrowing(db, ext["borrowing_id"], old_due)
+                create_notification(
+                    db,
+                    user_id=ext["user_id"],
+                    notif_type="extension_approved",
+                    title=f"Extension Approved: {ext['book_title']}",
+                    message=(
+                        f"Your return extension (+{req_days} days) was approved. "
+                        f"Your new due date is {new_due}."
+                        + (f" Note: {librarian_notes}" if librarian_notes else "")
+                    ),
+                    borrowing_id=ext["borrowing_id"],
+                    due_date_snapshot=new_due,
+                )
+                db.execute("COMMIT")
+                sync_due_date_notifications(db)
+                return {
+                    "ok": True,
+                    "new_due_date": new_due,
+                    "approved_duration_days": new_dur,
+                    "message": f"Approved extension for '{ext['book_title']}'. Updated due date to {new_due}.",
+                }
+            else:
+                db.execute(
+                    "UPDATE Extension_Requests SET status = 'Rejected', librarian_notes = ?, reviewed_at = ? WHERE extension_id = ?",
+                    (librarian_notes or "Declined by librarian. Original return date applies.", now_str, ext_id),
+                )
+                create_notification(
+                    db,
+                    user_id=ext["user_id"],
+                    notif_type="extension_rejected",
+                    title=f"Extension Declined: {ext['book_title']}",
+                    message=(
+                        f"Your extension request was declined. Original due date {ext['due_date']} still applies."
+                        + (f" Note: {librarian_notes}" if librarian_notes else "")
+                    ),
+                    borrowing_id=ext["borrowing_id"],
+                    due_date_snapshot=f"ext-rej-{ext_id}",
+                )
+                db.execute("COMMIT")
+                return {"ok": True, "message": f"Rejected extension request #{ext_id}. Original return date unchanged."}
+
+        if action == "admin_respond_lost_report":
+            report_id = int(payload["report_id"])
+            new_status = (payload.get("status") or "Under Review").strip()
+            librarian_response = (payload.get("librarian_response") or "").strip()[:1000]
+            if new_status not in Config.LOST_REPORT_STATUSES:
+                return {"ok": False, "status": 400, "message": "Invalid lost report status."}
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            report = db.execute(
+                """
+                SELECT lr.*, b.title AS book_title,
+                       u.full_name AS student_name, u.email AS student_email
+                FROM Lost_Book_Reports lr
+                JOIN Books b ON b.book_id = lr.book_id
+                JOIN Users u ON u.user_id = lr.user_id
+                WHERE lr.report_id = ?
+                """,
+                (report_id,),
+            ).fetchone()
+            if not report:
+                return {"ok": False, "status": 404, "message": "Lost book report not found."}
+            db.execute(
+                """
+                UPDATE Lost_Book_Reports
+                SET status = ?, librarian_response = ?, updated_at = ?
+                WHERE report_id = ?
+                """,
+                (new_status, librarian_response, now_str, report_id),
+            )
+            create_notification(
+                db,
+                user_id=report["user_id"],
+                notif_type="lost_report_update",
+                title=f"Lost Book Update ({new_status}): {report['book_title']}",
+                message=(
+                    f"Status updated to {new_status}."
+                    + (f" Librarian note: {librarian_response}" if librarian_response else "")
+                ),
+                borrowing_id=report["borrowing_id"],
+                due_date_snapshot=f"lost-{report_id}-{new_status}-{now_str}",
+            )
+            mail_result = send_lost_report_response_email(
+                db,
+                student_email=report["student_email"],
+                student_name=report["student_name"],
+                book_title=report["book_title"],
+                status=new_status,
+                librarian_response=librarian_response,
+                borrowing_id=report["borrowing_id"],
+            )
+            if mail_result["sent"]:
+                msg = f"Updated lost book report #{report_id} to {new_status} and emailed the response to {report['student_email']}."
+            else:
+                msg = f"Updated lost book report #{report_id} to {new_status}. Email status: {mail_result['message']}"
+            return {
+                "ok": True,
+                "email_status": mail_result["status"],
+                "message": msg,
+            }
 
         if action == "admin_manage_listing":
             lid = int(payload["listing_id"])

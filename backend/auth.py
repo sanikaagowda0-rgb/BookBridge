@@ -1,14 +1,29 @@
-"""Password hashing, CSRF protection, and role-based access helpers."""
+"""Password hashing, token helpers, CSRF protection, and strict role-based access helpers."""
 
 import hashlib
 import hmac
+import re
 import secrets
 from functools import wraps
+
+from backend.config import Config
 
 try:
     from flask import abort, flash, g, redirect, request, session, url_for
 except ImportError:
     abort = flash = g = redirect = request = session = url_for = None
+
+EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def is_allowed_student_email(email: str) -> bool:
+    """Return True strictly for syntactically valid @cambridge.edu.in addresses."""
+    cleaned = (email or "").strip().lower()
+    if not cleaned or not EMAIL_FORMAT_RE.match(cleaned):
+        return False
+    local, _, domain = cleaned.rpartition("@")
+    expected_domain = Config.ALLOWED_STUDENT_DOMAIN.lstrip("@").lower()
+    return bool(local) and domain == expected_domain
 
 
 def hash_password(password: str) -> str:
@@ -59,19 +74,36 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if not getattr(g, "user", None):
             flash("Please sign in to access this page.", "warning")
-            return redirect(url_for("login", next=request.path))
+            return redirect(url_for("student_login", next=request.path))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def student_required(view):
+    """Allow strictly authenticated student accounts (role == 'user'); block librarians."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = getattr(g, "user", None)
+        if not user:
+            flash("Please sign in with your Cambridge student account to access this page.", "warning")
+            return redirect(url_for("student_login", next=request.path))
+        if user["role"] != "user":
+            abort(403, description="This page is reserved for students. Please log out of the librarian account to switch to a student account.")
+        if not is_allowed_student_email(user["email"]):
+            abort(403, description=Config.ACCESS_RESTRICTED_MESSAGE)
         return view(*args, **kwargs)
     return wrapped
 
 
 def admin_required(view):
+    """Allow strictly authenticated librarian account (role == 'admin'); block students."""
     @wraps(view)
     def wrapped(*args, **kwargs):
         user = getattr(g, "user", None)
         if not user:
-            flash("Please sign in with an administrator account.", "warning")
-            return redirect(url_for("login", next=request.path))
+            flash("Please sign in with the librarian account.", "warning")
+            return redirect(url_for("librarian_login", next=request.path))
         if user["role"] != "admin":
-            abort(403)
+            abort(403, description="You do not have permission to access this librarian resource.")
         return view(*args, **kwargs)
     return wrapped

@@ -6,7 +6,7 @@
   <div class="auth-card">
     <span class="eyebrow">Join BookBridge CSE</span>
     <h1>Student Registration</h1>
-    <p class="auth-sub">Create your account to request CSE textbooks and exchange technical books with classmates.</p>
+    <p class="auth-sub">BookBridge is exclusively available to students of Cambridge Institute of Technology. Register with your official <strong>{{ allowed_student_domain }}</strong> email address to start using the library immediately.</p>
 
     <form method="post" action="{{ url_for('student_register') }}" class="form-stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -15,8 +15,9 @@
         <input id="regName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ form.get('full_name', '') }}" placeholder="Your full name">
       </div>
       <div class="field">
-        <label for="regEmail">Email Address *</label>
-        <input id="regEmail" type="email" name="email" class="input" required maxlength="160" autocomplete="email" value="{{ form.get('email', '') }}" placeholder="student@example.edu">
+        <label for="regEmail">Official College Email Address *</label>
+        <input id="regEmail" type="email" name="email" class="input" required maxlength="160" autocomplete="email" value="{{ form.get('email', '') }}" placeholder="name{{ allowed_student_domain }}">
+        <span class="field-hint">Only official <strong>{{ allowed_student_domain }}</strong> student emails are accepted.</span>
       </div>
       <div class="field">
         <label for="regPhone">Phone Number (optional)</label>

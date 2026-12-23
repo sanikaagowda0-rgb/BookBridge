@@ -21,6 +21,14 @@
       </a>
       <a href="{{ url_for('librarian_dashboard', section='issued') }}" class="sidebar-link {% if section == 'issued' %}active{% endif %}">Issued Books</a>
       <a href="{{ url_for('librarian_dashboard', section='returns') }}" class="sidebar-link {% if section == 'returns' %}active{% endif %}">Return Management</a>
+      <a href="{{ url_for('librarian_dashboard', section='extensions') }}" class="sidebar-link {% if section == 'extensions' %}active{% endif %}">
+        <span>Extension Requests</span>
+        {% if stats.pending_extensions %}<span class="sidebar-count">{{ stats.pending_extensions }}</span>{% endif %}
+      </a>
+      <a href="{{ url_for('librarian_dashboard', section='lost-reports') }}" class="sidebar-link {% if section == 'lost-reports' %}active{% endif %}">
+        <span>Lost Book Reports</span>
+        {% if stats.open_lost_reports %}<span class="sidebar-count">{{ stats.open_lost_reports }}</span>{% endif %}
+      </a>
       <a href="{{ url_for('librarian_dashboard', section='exchanges') }}" class="sidebar-link {% if section == 'exchanges' %}active{% endif %}">Book Exchange Requests</a>
       <a href="{{ url_for('librarian_dashboard', section='students') }}" class="sidebar-link {% if section == 'students' %}active{% endif %}">Student Management</a>
       <a href="{{ url_for('librarian_dashboard', section='reports') }}" class="sidebar-link {% if section == 'reports' %}active{% endif %}">Reports</a>
@@ -54,9 +62,48 @@
         <div class="kpi-card"><span class="kpi-label">Borrowed Copies</span><span class="kpi-value">{{ stats.borrowed_books }}</span></div>
         <div class="kpi-card"><span class="kpi-label">Reserved Copies</span><span class="kpi-value">{{ stats.reserved_books }}</span></div>
         <div class="kpi-card"><span class="kpi-label">Pending Borrow Requests</span><span class="kpi-value">{{ stats.pending_borrow_requests }}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Pending Extensions</span><span class="kpi-value">{{ stats.pending_extensions }}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Overdue Books</span><span class="kpi-value">{{ stats.overdue_count }}</span></div>
+        <div class="kpi-card"><span class="kpi-label">Open Lost Reports</span><span class="kpi-value">{{ stats.open_lost_reports }}</span></div>
         <div class="kpi-card"><span class="kpi-label">Registered Students</span><span class="kpi-value">{{ stats.registered_students }}</span></div>
         <div class="kpi-card"><span class="kpi-label">Active Exchange Listings</span><span class="kpi-value">{{ stats.active_exchange_listings }}</span></div>
         <div class="kpi-card"><span class="kpi-label">Pending Exchange Requests</span><span class="kpi-value">{{ stats.pending_exchange_requests }}</span></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Overdue Books Alert ({{ overdue_books|length }})</h2>
+          <a href="{{ url_for('librarian_dashboard', section='returns') }}" class="btn btn-secondary btn-sm">Open Return Desk</a>
+        </div>
+        {% if overdue_books %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Loan</th><th>Student</th><th>Textbook</th><th>Due Date</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                {% for ob in overdue_books %}
+                  <tr class="row-overdue">
+                    <td class="tabular">#{{ ob.borrowing_id }}</td>
+                    <td><strong>{{ ob.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ ob.student_email }}</small></td>
+                    <td><strong>{{ ob.title }}</strong><br><small style="color:var(--ink-faint);">{{ ob.author }}</small></td>
+                    <td class="tabular">{{ ob.due_date }}<br><span class="overdue-badge">Overdue</span></td>
+                    <td>
+                      <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=ob.borrowing_id) }}" class="inline-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="return_section" value="overview">
+                        <input type="hidden" name="action" value="return">
+                        <button type="submit" class="btn btn-gold btn-sm">Mark Returned</button>
+                      </form>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No overdue books right now.</p>
+        {% endif %}
       </div>
 
       <div class="charts-grid-2">
@@ -293,57 +340,57 @@
           <span class="eyebrow">Circulation Queue</span>
           <h1>Borrow Requests</h1>
         </div>
+        {% if not smtp_configured %}
+          <span class="smtp-note">SMTP not configured — approval emails are logged in Reports.</span>
+        {% endif %}
       </div>
       <div class="panel">
         {% if borrowings %}
           <div class="table-scroll">
             <table class="data-table">
               <thead>
-                <tr><th>ID</th><th>Student</th><th>Textbook</th><th>Copies</th><th>Requested</th><th>Due Date</th><th>Status</th><th>Action</th></tr>
+                <tr><th>ID</th><th>Student</th><th>Textbook</th><th>Copies</th><th>Duration</th><th>Due Date</th><th>Status</th><th>Action</th></tr>
               </thead>
               <tbody>
                 {% for br in borrowings %}
+                  {% set chosen = br.approved_duration_days or br.requested_duration_days or 14 %}
                   <tr>
                     <td class="tabular">#{{ br.borrowing_id }}</td>
                     <td><strong>{{ br.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ br.student_email }}</small></td>
                     <td><strong>{{ br.title }}</strong><br><small style="color:var(--ink-faint);">{{ br.author }}</small></td>
                     <td class="tabular">{{ br.available_copies }}/{{ br.total_copies }}</td>
-                    <td class="tabular">{{ br.request_date }}</td>
+                    <td class="tabular">
+                      Req: {{ br.requested_duration_days or 14 }}d
+                      {% if br.approved_duration_days %}<br><small style="color:var(--ink-faint);">Approved: {{ br.approved_duration_days }}d</small>{% endif %}
+                    </td>
                     <td class="tabular">{{ br.due_date or '—' }}</td>
                     <td><span class="status-text status-{{ br.status|lower }}">{{ br.status }}</span></td>
                     <td>
                       <div class="table-actions">
                         {% if br.status == 'Pending' %}
-                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
+                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="duration-action-form">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                             <input type="hidden" name="return_section" value="borrow-requests">
-                            <input type="hidden" name="action" value="approve">
-                            <button type="submit" class="btn btn-secondary btn-sm">Approve</button>
-                          </form>
-                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
-                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                            <input type="hidden" name="return_section" value="borrow-requests">
-                            <input type="hidden" name="action" value="issue">
-                            <button type="submit" class="btn btn-primary btn-sm">Issue (14d)</button>
-                          </form>
-                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
-                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                            <input type="hidden" name="return_section" value="borrow-requests">
-                            <input type="hidden" name="action" value="reject">
-                            <button type="submit" class="btn btn-danger btn-sm">Reject</button>
+                            <select name="approved_duration_days" class="select select-compact" aria-label="Approved duration in days">
+                              {% for d in allowed_durations %}
+                                <option value="{{ d }}" {% if chosen == d %}selected{% endif %}>{{ d }} days</option>
+                              {% endfor %}
+                            </select>
+                            <button type="submit" name="action" value="approve" class="btn btn-secondary btn-sm">Approve</button>
+                            <button type="submit" name="action" value="issue" class="btn btn-primary btn-sm">Issue</button>
+                            <button type="submit" name="action" value="reject" class="btn btn-danger btn-sm">Reject</button>
                           </form>
                         {% elif br.status == 'Approved' %}
-                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
+                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="duration-action-form">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                             <input type="hidden" name="return_section" value="borrow-requests">
-                            <input type="hidden" name="action" value="issue">
-                            <button type="submit" class="btn btn-primary btn-sm">Issue (14d)</button>
-                          </form>
-                          <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
-                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                            <input type="hidden" name="return_section" value="borrow-requests">
-                            <input type="hidden" name="action" value="reject">
-                            <button type="submit" class="btn btn-secondary btn-sm">Reject</button>
+                            <select name="approved_duration_days" class="select select-compact" aria-label="Issue duration in days">
+                              {% for d in allowed_durations %}
+                                <option value="{{ d }}" {% if chosen == d %}selected{% endif %}>{{ d }} days</option>
+                              {% endfor %}
+                            </select>
+                            <button type="submit" name="action" value="issue" class="btn btn-primary btn-sm">Issue</button>
+                            <button type="submit" name="action" value="reject" class="btn btn-secondary btn-sm">Reject</button>
                           </form>
                         {% elif br.status in ('Issued', 'Borrowed') %}
                           <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
@@ -390,12 +437,13 @@
               </thead>
               <tbody>
                 {% for br in issued_books %}
-                  <tr>
+                  {% set is_overdue = br.due_date and br.due_date < today_iso %}
+                  <tr class="{% if is_overdue %}row-overdue{% endif %}">
                     <td class="tabular">#{{ br.borrowing_id }}</td>
                     <td><strong>{{ br.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ br.student_email }}</small></td>
                     <td><strong>{{ br.title }}</strong><br><small style="color:var(--ink-faint);">{{ br.author }}</small></td>
                     <td class="tabular">{{ br.borrow_date or br.request_date }}</td>
-                    <td class="tabular">{{ br.due_date or '—' }}</td>
+                    <td class="tabular">{{ br.due_date or '—' }}{% if is_overdue %}<br><span class="overdue-badge">Overdue</span>{% endif %}</td>
                     <td><span class="status-text status-issued">{{ br.status }}</span></td>
                     <td>
                       <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
@@ -439,12 +487,13 @@
               </thead>
               <tbody>
                 {% for br in issued_books %}
-                  <tr>
+                  {% set is_overdue = br.due_date and br.due_date < today_iso %}
+                  <tr class="{% if is_overdue %}row-overdue{% endif %}">
                     <td class="tabular">#{{ br.borrowing_id }}</td>
                     <td><strong>{{ br.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ br.student_email }}</small></td>
                     <td><strong>{{ br.title }}</strong><br><small style="color:var(--ink-faint);">{{ br.category }}</small></td>
                     <td class="tabular">{{ br.borrow_date or br.request_date }}</td>
-                    <td class="tabular">{{ br.due_date or '—' }}</td>
+                    <td class="tabular">{{ br.due_date or '—' }}{% if is_overdue %}<br><span class="overdue-badge">Overdue</span>{% endif %}</td>
                     <td>
                       <form method="post" action="{{ url_for('admin_update_borrowing', borrowing_id=br.borrowing_id) }}" class="inline-form">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -460,6 +509,107 @@
           </div>
         {% else %}
           <p style="color:var(--ink-soft);margin:0;">All checked-out textbooks have been returned (or none match your search).</p>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if section == 'extensions' %}
+      <div class="admin-header">
+        <div>
+          <span class="eyebrow">Return Deadline Management</span>
+          <h1>Extension Requests ({{ extension_requests|length }})</h1>
+          <p style="color:var(--ink-soft);margin:4px 0 0;font-size:0.94rem;">Approve requests to automatically update the book due date and refresh return reminders. Rejecting retains the original return date.</p>
+        </div>
+      </div>
+      <div class="panel">
+        {% if extension_requests %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Student</th><th>Textbook</th><th>Dates &amp; Days</th><th>Reason</th><th>Status</th><th>Decision</th></tr>
+              </thead>
+              <tbody>
+                {% for er in extension_requests %}
+                  <tr>
+                    <td class="tabular">#{{ er.extension_id }}</td>
+                    <td><strong>{{ er.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ er.student_email }}</small></td>
+                    <td><strong>{{ er.book_title }}</strong><br><small style="color:var(--ink-faint);">{{ er.book_author }}</small></td>
+                    <td class="tabular">+{{ er.requested_days }}d<br><small style="color:var(--ink-faint);">{{ er.original_due_date }} &rarr; {{ er.requested_due_date }}</small></td>
+                    <td style="max-width:220px;">{{ er.reason }}</td>
+                    <td>
+                      <span class="status-text status-{{ er.status|lower }}">{{ er.status }}</span>
+                      {% if er.librarian_notes %}<br><small style="color:var(--ink-faint);">{{ er.librarian_notes }}</small>{% endif %}
+                    </td>
+                    <td>
+                      {% if er.status == 'Pending' %}
+                        <form method="post" action="{{ url_for('admin_review_extension', extension_id=er.extension_id) }}" class="ext-review-form">
+                          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                          <input type="text" name="librarian_notes" class="input input-compact" maxlength="400" placeholder="Optional note to student">
+                          <div class="table-actions">
+                            <button type="submit" name="action" value="approve" class="btn btn-primary btn-sm">Approve</button>
+                            <button type="submit" name="action" value="reject" class="btn btn-danger btn-sm">Reject</button>
+                          </div>
+                        </form>
+                      {% else %}
+                        <span style="font-size:0.8rem;color:var(--ink-faint);">Reviewed {{ er.reviewed_at or '' }}</span>
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No return extension requests have been submitted yet.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if section == 'lost-reports' %}
+      <div class="admin-header">
+        <div>
+          <span class="eyebrow">Issue Resolution</span>
+          <h1>Lost Book Reports ({{ lost_reports|length }})</h1>
+          <p style="color:var(--ink-soft);margin:4px 0 0;font-size:0.94rem;">Update report status and send guidance directly to the student&apos;s dashboard notifications.</p>
+        </div>
+      </div>
+      <div class="panel">
+        {% if lost_reports %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Student</th><th>Textbook</th><th>Student Report</th><th>Status</th><th>Update &amp; Respond</th></tr>
+              </thead>
+              <tbody>
+                {% for lr in lost_reports %}
+                  <tr>
+                    <td class="tabular">#{{ lr.report_id }}</td>
+                    <td><strong>{{ lr.student_name }}</strong><br><small style="color:var(--ink-faint);">{{ lr.student_email }}{% if lr.student_phone %} &middot; {{ lr.student_phone }}{% endif %}</small></td>
+                    <td><strong>{{ lr.book_title }}</strong><br><small style="color:var(--ink-faint);">Due: {{ lr.due_date or '—' }}</small></td>
+                    <td style="max-width:240px;">{{ lr.description }}<br><small style="color:var(--ink-faint);">{{ lr.created_at }}</small></td>
+                    <td>
+                      <span class="status-text status-{{ lr.status|lower|replace(' ', '-') }}">{{ lr.status }}</span>
+                      {% if lr.librarian_response %}<br><small style="color:var(--ink-soft);">{{ lr.librarian_response }}</small>{% endif %}
+                    </td>
+                    <td style="min-width:240px;">
+                      <form method="post" action="{{ url_for('admin_respond_lost_report', report_id=lr.report_id) }}" class="ext-review-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <select name="status" class="select select-compact" aria-label="Lost report status">
+                          {% for st in lost_report_statuses %}
+                            <option value="{{ st }}" {% if lr.status == st %}selected{% endif %}>{{ st }}</option>
+                          {% endfor %}
+                        </select>
+                        <textarea name="librarian_response" class="textarea textarea-compact" required maxlength="1000" placeholder="Write response or next steps for the student">{{ lr.librarian_response or '' }}</textarea>
+                        <button type="submit" class="btn btn-primary btn-sm">Save Response</button>
+                      </form>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No lost book reports have been submitted.</p>
         {% endif %}
       </div>
     {% endif %}
@@ -597,8 +747,12 @@
               <tr><td>Copies Available on Shelf</td><td class="tabular"><strong>{{ stats.available_copies }}</strong></td></tr>
               <tr><td>Copies Currently Issued</td><td class="tabular"><strong>{{ stats.borrowed_books }}</strong></td></tr>
               <tr><td>Copies Reserved (Approved)</td><td class="tabular"><strong>{{ stats.reserved_books }}</strong></td></tr>
+              <tr><td>Overdue Loans</td><td class="tabular"><strong>{{ stats.overdue_count }}</strong></td></tr>
+              <tr><td>Pending Extensions</td><td class="tabular"><strong>{{ stats.pending_extensions }}</strong></td></tr>
+              <tr><td>Open Lost Book Reports</td><td class="tabular"><strong>{{ stats.open_lost_reports }}</strong></td></tr>
               <tr><td>Registered Students</td><td class="tabular"><strong>{{ stats.registered_students }}</strong></td></tr>
               <tr><td>Active Exchange Listings</td><td class="tabular"><strong>{{ stats.active_exchange_listings }}</strong></td></tr>
+              <tr><td>SMTP Email Delivery</td><td class="tabular"><strong>{{ 'Configured' if smtp_configured else 'Not configured' }}</strong></td></tr>
             </tbody>
           </table>
         </div>
@@ -618,6 +772,36 @@
             {% endfor %}
           </div>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Email Delivery Log ({{ email_logs|length }})</h2>
+          {% if not smtp_configured %}<span class="smtp-note">Set SMTP env vars in .env to enable live delivery</span>{% endif %}
+        </div>
+        {% if email_logs %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Recipient</th><th>Type</th><th>Subject</th><th>Status</th><th>Detail</th><th>Logged</th></tr>
+              </thead>
+              <tbody>
+                {% for el in email_logs %}
+                  <tr>
+                    <td>{{ el.recipient_email }}</td>
+                    <td>{{ el.email_type }}</td>
+                    <td>{{ el.subject }}</td>
+                    <td><span class="status-text status-{{ 'available' if el.status == 'sent' else 'pending' if el.status == 'not_configured' else 'rejected' }}">{{ el.status }}</span></td>
+                    <td style="max-width:260px;"><small style="color:var(--ink-faint);">{{ el.detail or '—' }}</small></td>
+                    <td class="tabular">{{ el.created_at }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No approval, reminder, or lost-report response emails have been logged yet.</p>
+        {% endif %}
       </div>
 
       <div class="panel">

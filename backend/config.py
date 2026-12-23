@@ -10,7 +10,44 @@ class Config:
     UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
     MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB max upload
     ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
+
+    # Borrowing durations and extension rules
     LOAN_DURATION_DAYS = 14
+    ALLOWED_DURATIONS = (7, 14, 21, 30)
+    EXTENSION_DAY_OPTIONS = (2, 3, 5, 7, 10, 14)
+    MAX_EXTENSION_DAYS = 30
+
+    # Cambridge Institute of Technology restriction & pickup info
+    ALLOWED_STUDENT_DOMAIN = "@cambridge.edu.in"
+    ACCESS_RESTRICTED_TITLE = "ACCESS RESTRICTED!"
+    ACCESS_RESTRICTED_MESSAGE = (
+        "Sorry! BookBridge is exclusively available to students of Cambridge Institute "
+        "of Technology. Please register using your official college email address."
+    )
+    SINGLE_LIBRARIAN_MESSAGE = (
+        "LIBRARIAN ACCOUNT ALREADY EXISTS. Please contact the existing librarian for access."
+    )
+    COLLECTION_LOCATION = (
+        "Cambridge Institute of Technology,\n"
+        "K. R. Puram, Bengaluru, Karnataka."
+    )
+    COLLECTION_LOCATION_LINE = "Cambridge Institute of Technology, K. R. Puram, Bengaluru, Karnataka."
+    COLLECTION_TIMINGS = "Monday to Friday\n9:00 AM – 5:00 PM."
+    COLLECTION_TIMINGS_LINE = "Monday to Friday, 9:00 AM – 5:00 PM."
+
+    # Reminder scheduler interval (seconds)
+    REMINDER_CHECK_INTERVAL_SECONDS = 3600
+
+    # Optional base URL for outbound email references (falls back to platform APP_URL when APP_BASE_URL is unset)
+    APP_BASE_URL = (os.environ.get("APP_BASE_URL") or os.environ.get("APP_URL") or "").strip().rstrip("/")
+
+    # SMTP configuration (exclusively from environment variables; never hardcoded)
+    SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+    SMTP_PORT = int(os.environ.get("SMTP_PORT", "587") or "587")
+    SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "").strip()
+    SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+    SMTP_FROM_EMAIL = os.environ.get("SMTP_FROM_EMAIL", "").strip()
+    SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "1").strip().lower() not in ("0", "false", "no")
 
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
@@ -38,4 +75,6 @@ class Config:
     BORROW_STATUSES = ("Pending", "Approved", "Issued", "Returned", "Rejected")
     ACTIVE_BORROW_STATUSES = ("Pending", "Approved", "Issued", "Borrowed")
     EXCHANGE_STATUSES = ("Pending", "Accepted", "Rejected", "Completed")
+    EXTENSION_STATUSES = ("Pending", "Approved", "Rejected")
+    LOST_REPORT_STATUSES = ("Submitted", "Under Review", "Action Required", "Resolved")
     USER_ROLES = ("user", "admin")

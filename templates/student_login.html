@@ -6,13 +6,14 @@
   <div class="auth-card">
     <span class="eyebrow">Student Portal</span>
     <h1>Student Login</h1>
-    <p class="auth-sub">Sign in to browse CSE textbooks, submit borrowing requests, and exchange books with fellow students.</p>
+    <p class="auth-sub">Sign in with your official Cambridge Institute of Technology ({{ allowed_student_domain }}) email to browse CSE textbooks, submit borrowing requests, and exchange books with fellow students.</p>
 
     <form method="post" action="{{ url_for('student_login') }}" class="form-stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="field">
-        <label for="studentEmail">Email Address</label>
-        <input id="studentEmail" type="email" name="email" class="input" required autocomplete="email" value="{{ email }}" placeholder="student@example.edu">
+        <label for="studentEmail">Official College Email Address</label>
+        <input id="studentEmail" type="email" name="email" class="input" required autocomplete="email" value="{{ email }}" placeholder="name{{ allowed_student_domain }}">
+        <span class="field-hint">Only official <strong>{{ allowed_student_domain }}</strong> student accounts can sign in.</span>
       </div>
       <div class="field">
         <label for="studentPassword">Password</label>

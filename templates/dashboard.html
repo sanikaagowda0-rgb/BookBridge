@@ -11,6 +11,7 @@
         <p>Track currently issued CSE textbooks, pending borrow requests, returned books, and peer exchange offers.</p>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <a href="{{ url_for('borrow_page') }}" class="btn btn-gold">Borrow Book</a>
         <a href="{{ url_for('explore') }}" class="btn btn-secondary">Browse CSE Books</a>
         <a href="{{ url_for('list_exchange_book') }}" class="btn btn-primary">List Textbook</a>
       </div>
@@ -42,9 +43,43 @@
           <span class="kpi-value">{{ reading_history|length }}</span>
         </div>
         <div class="kpi-card">
+          <span class="kpi-label">Unread Reminders</span>
+          <span class="kpi-value">{{ unread_notifications }}</span>
+        </div>
+        <div class="kpi-card">
           <span class="kpi-label">Exchange Listings</span>
           <span class="kpi-value">{{ listings|length }}</span>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Return Reminders &amp; Notifications {% if unread_notifications %}<span class="notif-unread-badge">{{ unread_notifications }} unread</span>{% endif %}</h2>
+        </div>
+        {% if notifications %}
+          <ul class="notif-list">
+            {% for n in notifications[:8] %}
+              <li class="notif-item {% if not n.is_read %}is-unread{% endif %} {% if n.notif_type == 'overdue' %}is-overdue{% endif %}">
+                <div>
+                  <div class="notif-title">{{ n.title }}</div>
+                  <div class="notif-msg">{{ n.message }}</div>
+                  <div class="notif-meta tabular">{{ n.created_at }}</div>
+                </div>
+                {% if not n.is_read %}
+                  <form method="post" action="{{ url_for('mark_notification_read', notification_id=n.notification_id) }}" class="inline-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="next" value="{{ url_for('dashboard') }}">
+                    <button type="submit" class="btn btn-secondary btn-sm">Mark Read</button>
+                  </form>
+                {% else %}
+                  <span style="font-size:0.78rem;color:var(--ink-faint);">Read</span>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No return reminders or library notifications right now.</p>
+        {% endif %}
       </div>
 
       <div class="panel">
@@ -56,15 +91,16 @@
           <div class="table-scroll">
             <table class="data-table">
               <thead>
-                <tr><th>Book</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr>
+                <tr><th>Book</th><th>Requested</th><th>Duration</th><th>Due Date</th><th>Status</th></tr>
               </thead>
               <tbody>
                 {% for b in active_borrowings %}
-                  <tr>
+                  {% set is_overdue = b.status in ('Issued', 'Borrowed') and b.due_date and b.due_date < today_iso %}
+                  <tr class="{% if is_overdue %}row-overdue{% endif %}">
                     <td><a href="{{ url_for('book_details', book_id=b.book_id) }}"><strong>{{ b.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ b.author }}</small></td>
                     <td class="tabular">{{ b.request_date }}</td>
-                    <td class="tabular">{{ b.borrow_date or '—' }}</td>
-                    <td class="tabular">{{ b.due_date or '—' }}</td>
+                    <td class="tabular">{{ b.approved_duration_days or b.requested_duration_days or 14 }} days</td>
+                    <td class="tabular">{{ b.due_date or '—' }}{% if is_overdue %}<br><span class="overdue-badge">Overdue</span>{% endif %}</td>
                     <td><span class="status-text status-{{ b.status|lower }}">{{ b.status }}</span></td>
                   </tr>
                 {% endfor %}
@@ -72,7 +108,7 @@
             </table>
           </div>
         {% else %}
-          <p style="color:var(--ink-soft);margin:0;">No active borrowed books or pending requests. <a href="{{ url_for('explore') }}">Explore CSE textbooks</a> to submit a request.</p>
+          <p style="color:var(--ink-soft);margin:0;">No active borrowed books or pending requests. <a href="{{ url_for('borrow_page') }}">Borrow a CSE textbook</a> to get started.</p>
         {% endif %}
       </div>
 
@@ -88,26 +124,95 @@
     {% endif %}
 
     {% if tab == 'library' %}
+      <div class="collection-box" style="margin-bottom:20px;">
+        <div class="collection-box-head">
+          <h3>Physical Library Collection Information</h3>
+        </div>
+        <div class="collection-box-grid">
+          <div class="collection-detail">
+            <strong>Collection Location:</strong>
+            <span>{{ collection_location }}</span>
+          </div>
+          <div class="collection-detail">
+            <strong>Collection Timings:</strong>
+            <span>{{ collection_timings }}</span>
+          </div>
+        </div>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <h2>Currently Borrowed &amp; Pending Requests</h2>
-          <a href="{{ url_for('explore') }}" class="btn btn-primary btn-sm">Request Another Textbook</a>
+          <a href="{{ url_for('borrow_page') }}" class="btn btn-primary btn-sm">Borrow Another Textbook</a>
         </div>
         {% if active_borrowings %}
           <div class="table-scroll">
             <table class="data-table">
               <thead>
-                <tr><th>ID</th><th>Textbook</th><th>Requested</th><th>Issued</th><th>Due Date</th><th>Status</th></tr>
+                <tr><th>ID</th><th>Textbook</th><th>Duration</th><th>Due Date</th><th>Status</th><th>Student Actions</th></tr>
               </thead>
               <tbody>
                 {% for b in active_borrowings %}
-                  <tr>
+                  {% set is_overdue = b.status in ('Issued', 'Borrowed') and b.due_date and b.due_date < today_iso %}
+                  <tr class="{% if is_overdue %}row-overdue{% endif %}">
                     <td class="tabular">#{{ b.borrowing_id }}</td>
                     <td><a href="{{ url_for('book_details', book_id=b.book_id) }}"><strong>{{ b.title }}</strong></a><br><small style="color:var(--ink-faint);">{{ b.author }} &middot; {{ b.category }}</small></td>
-                    <td class="tabular">{{ b.request_date }}</td>
-                    <td class="tabular">{{ b.borrow_date or '—' }}</td>
-                    <td class="tabular">{{ b.due_date or '—' }}</td>
+                    <td class="tabular">
+                      Req: {{ b.requested_duration_days or 14 }}d
+                      {% if b.approved_duration_days %}<br><small style="color:var(--ink-faint);">Approved: {{ b.approved_duration_days }}d</small>{% endif %}
+                    </td>
+                    <td class="tabular">
+                      {{ b.due_date or '—' }}
+                      {% if is_overdue %}<br><span class="overdue-badge">Overdue</span>{% endif %}
+                      {% if b.latest_extension_status %}<br><small style="color:var(--ink-faint);">Ext: {{ b.latest_extension_status }}</small>{% endif %}
+                    </td>
                     <td><span class="status-text status-{{ b.status|lower }}">{{ b.status }}</span></td>
+                    <td>
+                      {% if b.status in ('Issued', 'Borrowed') %}
+                        <div class="stacked-actions">
+                          {% if not b.has_pending_extension %}
+                            <details class="inline-expand">
+                              <summary class="btn btn-secondary btn-sm">Request Return Extension</summary>
+                              <form method="post" action="{{ url_for('request_return_extension', borrowing_id=b.borrowing_id) }}" class="expand-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <div class="field">
+                                  <label for="extDays-{{ b.borrowing_id }}">Additional Days</label>
+                                  <select id="extDays-{{ b.borrowing_id }}" name="requested_days" class="select select-compact ext-days-select" data-current-due="{{ b.due_date or today_iso }}" data-preview-target="extPreview-{{ b.borrowing_id }}">
+                                    {% for d in extension_day_options %}
+                                      <option value="{{ d }}">+{{ d }} days</option>
+                                    {% endfor %}
+                                  </select>
+                                </div>
+                                <div class="ext-preview-line">
+                                  New Return Date: <strong id="extPreview-{{ b.borrowing_id }}" class="tabular">{{ b.due_date or today_iso }}</strong>
+                                </div>
+                                <div class="field">
+                                  <label for="extReason-{{ b.borrowing_id }}">Reason for Extension *</label>
+                                  <textarea id="extReason-{{ b.borrowing_id }}" name="reason" class="textarea textarea-compact" required minlength="5" maxlength="500" placeholder="Briefly explain why you need more time"></textarea>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm">Submit Extension Request</button>
+                              </form>
+                            </details>
+                          {% else %}
+                            <span style="font-size:0.78rem;color:var(--ink-faint);">Extension pending review</span>
+                          {% endif %}
+
+                          <details class="inline-expand">
+                            <summary class="btn btn-danger btn-sm">Report Lost Book</summary>
+                            <form method="post" action="{{ url_for('report_lost_book', borrowing_id=b.borrowing_id) }}" class="expand-form">
+                              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                              <div class="field">
+                                <label for="lostDesc-{{ b.borrowing_id }}">Explain What Happened *</label>
+                                <textarea id="lostDesc-{{ b.borrowing_id }}" name="description" class="textarea textarea-compact" required minlength="8" maxlength="1200" placeholder="Describe when and where the textbook was lost"></textarea>
+                              </div>
+                              <button type="submit" class="btn btn-danger btn-sm">Submit Lost Report</button>
+                            </form>
+                          </details>
+                        </div>
+                      {% else %}
+                        <span style="font-size:0.8rem;color:var(--ink-faint);">Collect after approval</span>
+                      {% endif %}
+                    </td>
                   </tr>
                 {% endfor %}
               </tbody>
@@ -116,6 +221,62 @@
           <p style="font-size:0.84rem;color:var(--ink-faint);margin:14px 0 0;">Returns are verified and marked complete by the librarian when the physical textbook is handed back.</p>
         {% else %}
           <p style="color:var(--ink-soft);margin:0;">No active issued books or pending requests right now.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>My Extension Requests</h2></div>
+        {% if extension_requests %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Book</th><th>Extra Days</th><th>Original Due</th><th>Requested Due</th><th>Reason</th><th>Status &amp; Librarian Note</th></tr>
+              </thead>
+              <tbody>
+                {% for er in extension_requests %}
+                  <tr>
+                    <td><strong>{{ er.book_title }}</strong><br><small style="color:var(--ink-faint);">{{ er.book_author }}</small></td>
+                    <td class="tabular">+{{ er.requested_days }}d</td>
+                    <td class="tabular">{{ er.original_due_date }}</td>
+                    <td class="tabular">{{ er.requested_due_date }}</td>
+                    <td style="max-width:220px;">{{ er.reason }}</td>
+                    <td>
+                      <span class="status-text status-{{ er.status|lower }}">{{ er.status }}</span>
+                      {% if er.librarian_notes %}<br><small style="color:var(--ink-soft);">{{ er.librarian_notes }}</small>{% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">You have not requested any return extensions yet.</p>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>My Lost Book Reports</h2></div>
+        {% if lost_reports %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>Book</th><th>Reported</th><th>Description</th><th>Status</th><th>Librarian Response</th></tr>
+              </thead>
+              <tbody>
+                {% for lr in lost_reports %}
+                  <tr>
+                    <td><strong>{{ lr.book_title }}</strong><br><small style="color:var(--ink-faint);">Due: {{ lr.due_date or '—' }}</small></td>
+                    <td class="tabular">{{ lr.created_at }}</td>
+                    <td style="max-width:240px;">{{ lr.description }}</td>
+                    <td><span class="status-text status-{{ lr.status|lower|replace(' ', '-') }}">{{ lr.status }}</span></td>
+                    <td style="max-width:240px;">{{ lr.librarian_response or 'Awaiting librarian review' }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:var(--ink-soft);margin:0;">No lost book reports submitted.</p>
         {% endif %}
       </div>
 
@@ -287,7 +448,7 @@
           <div class="field">
             <label for="profEmail">Email Address</label>
             <input id="profEmail" type="email" class="input" value="{{ current_user.email }}" disabled>
-            <span class="field-hint">Email addresses are linked to your borrowing and exchange history.</span>
+            <span class="field-hint">Official Cambridge email ({{ allowed_student_domain }}) linked to your borrowing and exchange history.</span>
           </div>
           <div class="field">
             <label for="profPhone">Phone Number</label>

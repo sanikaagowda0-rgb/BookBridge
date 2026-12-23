@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Categories — BookBridge CSE{% endblock %}
+
+{% block content %}
+<section class="page-banner">
+  <div class="container">
+    <span class="eyebrow">Subject Directory</span>
+    <h1>CSE Book Categories</h1>
+    <p>Browse {{ total_books }} Computer Science and Engineering textbooks organized across {{ categories|length }} core disciplines ({{ available_books }} titles currently available).</p>
+  </div>
+</section>
+
+<section class="section" style="padding-top:36px;">
+  <div class="container">
+    <div class="categories-grid">
+      {% for cat in categories %}
+        <a href="{{ url_for('explore', category=cat) }}" class="category-tile">
+          <span class="category-tile-num">{{ "%02d"|format(loop.index) }}</span>
+          <span class="category-tile-name">{{ cat }}</span>
+          <span class="category-tile-count tabular">{{ category_counts.get(cat, 0) }} {{ 'book' if category_counts.get(cat, 0) == 1 else 'books' }}</span>
+        </a>
+      {% endfor %}
+    </div>
+
+    <div style="margin-top:34px;display:flex;gap:12px;flex-wrap:wrap;">
+      <a href="{{ url_for('explore') }}" class="btn btn-primary">Explore All Books</a>
+      <a href="{{ url_for('borrow_page') }}" class="btn btn-secondary">Borrow a Book</a>
+    </div>
+  </div>
+</section>
+{% endblock %}

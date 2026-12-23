@@ -4,42 +4,54 @@
 {% block content %}
 <div class="auth-wrap" style="max-width:560px;">
   <div class="auth-card">
-    <span class="eyebrow">First-Time Setup</span>
-    <h1>Create Librarian Account</h1>
-    <p class="auth-sub">Set up the primary BookBridge CSE librarian account. This page locks automatically as soon as an administrator exists.</p>
+    {% if locked %}
+      <span class="eyebrow">Access Locked</span>
+      <h1>Librarian Setup Unavailable</h1>
+      <div class="inline-resend-box" style="margin-top:14px;">
+        <p style="margin:0;color:var(--crimson);font-weight:600;">LIBRARIAN ACCOUNT ALREADY EXISTS. Please contact the existing librarian for access.</p>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:20px;">
+        <a href="{{ url_for('librarian_login') }}" class="btn btn-primary">Librarian Login</a>
+        <a href="{{ url_for('index') }}" class="btn btn-secondary">Back to Home</a>
+      </div>
+    {% else %}
+      <span class="eyebrow">First-Time Setup</span>
+      <h1>Create Librarian Account</h1>
+      <p class="auth-sub">Set up the single BookBridge CSE librarian account. Only one librarian account is permitted and this page locks automatically once created.</p>
 
-    <form method="post" class="form-stack">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <div class="field">
-        <label for="adminName">Full Name *</label>
-        <input id="adminName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ form.get('full_name', '') }}">
-      </div>
-      <div class="form-row-2">
+      <form method="post" class="form-stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="field">
-          <label for="adminEmail">Email Address *</label>
-          <input id="adminEmail" type="email" name="email" class="input" required maxlength="160" value="{{ form.get('email', '') }}">
+          <label for="adminName">Full Name *</label>
+          <input id="adminName" type="text" name="full_name" class="input" required minlength="2" maxlength="120" value="{{ form.get('full_name', '') }}">
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label for="adminEmail">Email Address *</label>
+            <input id="adminEmail" type="email" name="email" class="input" required maxlength="160" value="{{ form.get('email', '') }}">
+          </div>
+          <div class="field">
+            <label for="adminUser">Username (optional)</label>
+            <input id="adminUser" type="text" name="username" class="input" maxlength="40" value="{{ form.get('username', '') }}" placeholder="e.g., librarian">
+          </div>
         </div>
         <div class="field">
-          <label for="adminUser">Username (optional)</label>
-          <input id="adminUser" type="text" name="username" class="input" maxlength="40" value="{{ form.get('username', '') }}" placeholder="e.g., librarian">
+          <label for="adminPhone">Phone Number (optional)</label>
+          <input id="adminPhone" type="tel" name="phone" class="input" maxlength="20" value="{{ form.get('phone', '') }}">
         </div>
-      </div>
-      <div class="field">
-        <label for="adminPhone">Phone Number (optional)</label>
-        <input id="adminPhone" type="tel" name="phone" class="input" maxlength="20" value="{{ form.get('phone', '') }}">
-      </div>
-      <div class="form-row-2">
-        <div class="field">
-          <label for="adminPw">Password *</label>
-          <input id="adminPw" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="8+ characters">
+        <div class="form-row-2">
+          <div class="field">
+            <label for="adminPw">Password *</label>
+            <input id="adminPw" type="password" name="password" class="input" required minlength="8" autocomplete="new-password" placeholder="8+ characters">
+          </div>
+          <div class="field">
+            <label for="adminPw2">Confirm Password *</label>
+            <input id="adminPw2" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password">
+          </div>
         </div>
-        <div class="field">
-          <label for="adminPw2">Confirm Password *</label>
-          <input id="adminPw2" type="password" name="confirm_password" class="input" required minlength="8" autocomplete="new-password">
-        </div>
-      </div>
-      <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Complete Librarian Setup</button>
-    </form>
+        <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">Complete Librarian Setup</button>
+      </form>
+    {% endif %}
   </div>
 </div>
 {% endblock %}

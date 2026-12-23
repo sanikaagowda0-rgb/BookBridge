@@ -24,12 +24,21 @@ from backend.auth import (
     admin_required,
     generate_csrf_token,
     hash_password,
+    is_allowed_student_email,
     login_required,
+    student_required,
     verify_csrf_token,
     verify_password,
 )
 from backend.config import Config
 from backend.database import compute_availability_status, get_connection, init_database
+from backend.mailer import is_smtp_configured, send_approval_email, send_lost_report_response_email
+from backend.notifications import (
+    clear_future_reminders_for_borrowing,
+    create_notification,
+    start_reminder_scheduler,
+    sync_due_date_notifications,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -38,6 +47,8 @@ os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 os.makedirs(os.path.dirname(app.config["DATABASE_PATH"]), exist_ok=True)
 
 init_database()
+if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    start_reminder_scheduler()
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_RE = re.compile(r"^[0-9+\-\s()]{7,20}$")
@@ -196,6 +207,15 @@ def inject_globals():
         "categories": app.config["CATEGORIES"],
         "conditions": app.config["BOOK_CONDITIONS"],
         "availability_statuses": app.config["AVAILABILITY_STATUSES"],
+        "allowed_durations": app.config["ALLOWED_DURATIONS"],
+        "extension_day_options": app.config["EXTENSION_DAY_OPTIONS"],
+        "lost_report_statuses": app.config["LOST_REPORT_STATUSES"],
+        "allowed_student_domain": app.config["ALLOWED_STUDENT_DOMAIN"],
+        "collection_location": app.config["COLLECTION_LOCATION"],
+        "collection_location_line": app.config["COLLECTION_LOCATION_LINE"],
+        "collection_timings": app.config["COLLECTION_TIMINGS"],
+        "collection_timings_line": app.config["COLLECTION_TIMINGS_LINE"],
+        "smtp_configured": is_smtp_configured(),
         "cover_url_for": cover_url_for,
         "cover_palette": cover_palette,
         "has_admin": admin_exists(),
@@ -268,6 +288,26 @@ def explore():
     )
 
 
+@app.route("/categories")
+def categories_page():
+    db = get_db()
+    return render_template("categories.html", category_counts=compute_category_counts(db))
+
+
+@app.route("/borrow")
+def borrow_page():
+    db = get_db()
+    available_books = db.execute(
+        "SELECT * FROM Books WHERE available_copies > 0 ORDER BY title ASC"
+    ).fetchall()
+    selected_id = request.args.get("book_id", type=int)
+    return render_template(
+        "borrow.html",
+        available_books=available_books,
+        selected_book_id=selected_id,
+    )
+
+
 @app.route("/api/books")
 def api_books():
     q = request.args.get("q", "").strip()
@@ -323,11 +363,26 @@ def book_details(book_id: int):
     )
 
 
+@app.route("/borrow", methods=["POST"])
+@student_required
+def borrow_book_form():
+    raw_id = request.form.get("book_id", "").strip()
+    if not raw_id.isdigit():
+        flash("Please select a CSE textbook to borrow.", "error")
+        return redirect(url_for("borrow_page"))
+    return borrow_book(int(raw_id))
+
+
 @app.route("/books/<int:book_id>/borrow", methods=["POST"])
-@login_required
+@student_required
 def borrow_book(book_id: int):
     db = get_db()
     notes = request.form.get("notes", "").strip()[:400]
+    dur_raw = request.form.get("duration_days", str(app.config["LOAN_DURATION_DAYS"])).strip()
+    if not dur_raw.isdigit() or int(dur_raw) not in app.config["ALLOWED_DURATIONS"]:
+        flash("Please choose a valid borrowing duration (7, 14, 21, or 30 days).", "error")
+        return redirect(url_for("book_details", book_id=book_id))
+    duration_days = int(dur_raw)
     try:
         db.execute("BEGIN IMMEDIATE")
         book = db.execute(
@@ -357,13 +412,16 @@ def borrow_book(book_id: int):
 
         today = datetime.now().strftime("%Y-%m-%d")
         cur = db.execute(
-            "INSERT INTO Borrowings (user_id, book_id, request_date, status, notes) VALUES (?, ?, ?, 'Pending', ?)",
-            (g.user["user_id"], book_id, today, notes),
+            """
+            INSERT INTO Borrowings (user_id, book_id, request_date, requested_duration_days, status, notes)
+            VALUES (?, ?, ?, ?, 'Pending', ?)
+            """,
+            (g.user["user_id"], book_id, today, duration_days, notes),
         )
         db.execute("COMMIT")
         flash(
-            f"Borrow request #{cur.lastrowid} submitted for '{book['title']}'. "
-            "The librarian will review availability before approving and issuing it (14-day loan).",
+            f"Borrow request #{cur.lastrowid} submitted for '{book['title']}' ({duration_days} days). "
+            f"Once approved by the librarian, collect your book at {app.config['COLLECTION_LOCATION_LINE']}.",
             "success",
         )
         return redirect(url_for("my_library"))
@@ -418,7 +476,7 @@ def exchange():
 
 
 @app.route("/exchange/list", methods=["GET", "POST"])
-@login_required
+@student_required
 def list_exchange_book():
     if request.method == "POST":
         title = request.form.get("title", "").strip()
@@ -683,6 +741,14 @@ def student_register():
         if not EMAIL_RE.match(email):
             flash("Please enter a valid email address.", "error")
             return render_template("student_register.html", form=request.form), 400
+        if not is_allowed_student_email(email):
+            return render_template(
+                "student_register.html",
+                form=request.form,
+                access_restricted_popup=True,
+                access_restricted_title=app.config["ACCESS_RESTRICTED_TITLE"],
+                access_restricted_message=app.config["ACCESS_RESTRICTED_MESSAGE"],
+            ), 403
         if phone and not PHONE_RE.match(phone):
             flash("Please enter a valid phone number (7–20 digits).", "error")
             return render_template("student_register.html", form=request.form), 400
@@ -697,29 +763,36 @@ def student_register():
             if existing:
                 if existing["password_hash"] == "!CLAIM_REQUIRED":
                     db.execute(
-                        "UPDATE Users SET full_name=?, phone=?, password_hash=? WHERE user_id=?",
+                        """
+                        UPDATE Users
+                        SET full_name=?, phone=?, password_hash=?
+                        WHERE user_id=?
+                        """,
                         (full_name[:120], phone[:20], hash_password(password), existing["user_id"]),
                     )
-                    user_id = existing["user_id"]
                 else:
                     db.execute("ROLLBACK")
                     flash("A student account with that email address already exists.", "error")
                     return render_template("student_register.html", form=request.form), 400
             else:
-                user_id = db.execute(
-                    "INSERT INTO Users (full_name, email, phone, password_hash, role) VALUES (?, ?, ?, ?, 'user')",
+                db.execute(
+                    """
+                    INSERT INTO Users (full_name, email, phone, password_hash, role)
+                    VALUES (?, ?, ?, ?, 'user')
+                    """,
                     (full_name[:120], email[:160], phone[:20], hash_password(password)),
-                ).lastrowid
+                )
             db.execute("COMMIT")
-            session.clear()
-            session["user_id"] = user_id
-            session["csrf_token"] = secrets.token_urlsafe(32)
-            flash(f"Welcome to BookBridge CSE, {full_name}!", "success")
-            return redirect(safe_next_url(request.args.get("next", ""), url_for("dashboard")))
         except sqlite3.IntegrityError:
             db.execute("ROLLBACK")
             flash("An account with that email already exists.", "error")
             return render_template("student_register.html", form=request.form), 400
+
+        flash(
+            f"Account created for {email}. You can now log in immediately with your @cambridge.edu.in account.",
+            "success",
+        )
+        return redirect(url_for("student_login", email=email))
 
     return render_template("student_register.html", form={})
 
@@ -733,19 +806,37 @@ def student_login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
-        user = get_db().execute("SELECT * FROM Users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+        if not is_allowed_student_email(email):
+            return render_template(
+                "student_login.html",
+                email=email,
+                access_restricted_popup=True,
+                access_restricted_title=app.config["ACCESS_RESTRICTED_TITLE"],
+                access_restricted_message=app.config["ACCESS_RESTRICTED_MESSAGE"],
+            ), 403
+
+        user = get_db().execute(
+            "SELECT * FROM Users WHERE LOWER(TRIM(email)) = LOWER(?)", (email,)
+        ).fetchone()
         if not user or not verify_password(user["password_hash"], password):
             flash("Invalid student email or password.", "error")
             return render_template("student_login.html", email=email), 401
+        if user["role"] != "user":
+            flash("Librarian accounts must sign in through Librarian Login. Please use the Librarian Login portal.", "warning")
+            return render_template("student_login.html", email=email), 403
 
         session.clear()
         session["user_id"] = user["user_id"]
         session["csrf_token"] = secrets.token_urlsafe(32)
         flash(f"Welcome back, {user['full_name']}!", "success")
-        dest = url_for("librarian_dashboard") if user["role"] == "admin" else url_for("dashboard")
-        return redirect(safe_next_url(request.args.get("next", ""), dest))
+        # Always open Student Dashboard strictly (ignore any librarian ?next=)
+        next_url = safe_next_url(request.args.get("next", ""), url_for("dashboard"))
+        if next_url.startswith("/librarian") or next_url.startswith("/admin"):
+            next_url = url_for("dashboard")
+        return redirect(next_url)
 
-    return render_template("student_login.html", email="")
+    prefill_email = request.args.get("email", "").strip().lower()
+    return render_template("student_login.html", email=prefill_email)
 
 
 @app.route("/librarian/login", methods=["GET", "POST"])
@@ -754,7 +845,7 @@ def librarian_login():
     if g.user:
         if g.user["role"] == "admin":
             return redirect(url_for("librarian_dashboard"))
-        flash("You are signed in as a student. Sign out first to access Librarian Login.", "warning")
+        flash("You are signed in as a student. Please log out first before switching to Librarian Login.", "warning")
         return redirect(url_for("dashboard"))
 
     if request.method == "POST":
@@ -772,7 +863,10 @@ def librarian_login():
         session["user_id"] = user["user_id"]
         session["csrf_token"] = secrets.token_urlsafe(32)
         flash(f"Welcome to the Librarian Console, {user['full_name']}.", "success")
-        return redirect(safe_next_url(request.args.get("next", ""), url_for("librarian_dashboard")))
+        next_url = safe_next_url(request.args.get("next", ""), url_for("librarian_dashboard"))
+        if next_url.startswith(("/dashboard", "/student", "/my-books", "/my-library", "/my-exchange", "/profile")):
+            next_url = url_for("librarian_dashboard")
+        return redirect(next_url)
 
     return render_template("librarian_login.html", identifier="")
 
@@ -793,13 +887,51 @@ def logout():
 
 def _student_dashboard_context(user_id: int):
     db = get_db()
+    sync_due_date_notifications(db)
     borrowings = db.execute(
         """
-        SELECT br.*, b.title, b.author, b.category, b.cover_image
+        SELECT br.*, b.title, b.author, b.category, b.cover_image,
+               (SELECT er.status FROM Extension_Requests er
+                WHERE er.borrowing_id = br.borrowing_id ORDER BY er.extension_id DESC LIMIT 1) AS latest_extension_status,
+               (SELECT er.requested_due_date FROM Extension_Requests er
+                WHERE er.borrowing_id = br.borrowing_id ORDER BY er.extension_id DESC LIMIT 1) AS latest_extension_due,
+               (SELECT COUNT(*) FROM Extension_Requests er
+                WHERE er.borrowing_id = br.borrowing_id AND er.status = 'Pending') AS has_pending_extension
         FROM Borrowings br
         JOIN Books b ON b.book_id = br.book_id
         WHERE br.user_id = ?
         ORDER BY br.borrowing_id DESC
+        """,
+        (user_id,),
+    ).fetchall()
+    extension_requests = db.execute(
+        """
+        SELECT er.*, b.title AS book_title, b.author AS book_author
+        FROM Extension_Requests er
+        JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+        JOIN Books b ON b.book_id = br.book_id
+        WHERE er.user_id = ?
+        ORDER BY er.extension_id DESC
+        """,
+        (user_id,),
+    ).fetchall()
+    notifications = db.execute(
+        """
+        SELECT * FROM Notifications
+        WHERE user_id = ?
+        ORDER BY is_read ASC, notification_id DESC
+        LIMIT 30
+        """,
+        (user_id,),
+    ).fetchall()
+    lost_reports = db.execute(
+        """
+        SELECT lr.*, b.title AS book_title, b.author AS book_author, br.due_date
+        FROM Lost_Book_Reports lr
+        JOIN Books b ON b.book_id = lr.book_id
+        JOIN Borrowings br ON br.borrowing_id = lr.borrowing_id
+        WHERE lr.user_id = ?
+        ORDER BY lr.report_id DESC
         """,
         (user_id,),
     ).fetchall()
@@ -834,21 +966,27 @@ def _student_dashboard_context(user_id: int):
         """,
         (user_id,),
     ).fetchall()
+    unread_count = sum(1 for n in notifications if not int(n["is_read"] or 0))
     return {
         "borrowings": borrowings,
         "pending_borrowings": [b for b in borrowings if b["status"] in ("Pending", "Approved")],
         "issued_borrowings": [b for b in borrowings if b["status"] in ("Issued", "Borrowed")],
         "active_borrowings": [b for b in borrowings if b["status"] in ("Pending", "Approved", "Issued", "Borrowed")],
         "reading_history": [b for b in borrowings if b["status"] == "Returned"],
+        "extension_requests": extension_requests,
+        "notifications": notifications,
+        "unread_notifications": unread_count,
+        "lost_reports": lost_reports,
         "listings": listings,
         "incoming": incoming,
         "outgoing": outgoing,
+        "today_iso": datetime.now().strftime("%Y-%m-%d"),
     }
 
 
 @app.route("/dashboard")
 @app.route("/student/dashboard")
-@login_required
+@student_required
 def dashboard():
     data = _student_dashboard_context(g.user["user_id"])
     return render_template("dashboard.html", tab="overview", **data)
@@ -856,21 +994,21 @@ def dashboard():
 
 @app.route("/my-books")
 @app.route("/my-library")
-@login_required
+@student_required
 def my_library():
     data = _student_dashboard_context(g.user["user_id"])
     return render_template("dashboard.html", tab="library", **data)
 
 
 @app.route("/my-exchange")
-@login_required
+@student_required
 def my_exchange():
     data = _student_dashboard_context(g.user["user_id"])
     return render_template("dashboard.html", tab="exchange", **data)
 
 
 @app.route("/profile", methods=["GET", "POST"])
-@login_required
+@student_required
 def profile():
     if request.method == "POST":
         full_name = request.form.get("full_name", "").strip()
@@ -890,6 +1028,124 @@ def profile():
 
     data = _student_dashboard_context(g.user["user_id"])
     return render_template("dashboard.html", tab="profile", **data)
+
+
+@app.route("/borrowings/<int:borrowing_id>/extend", methods=["POST"])
+@student_required
+def request_return_extension(borrowing_id: int):
+    raw_days = request.form.get("requested_days", "").strip()
+    reason = request.form.get("reason", "").strip()
+    if not raw_days.isdigit() or int(raw_days) < 1 or int(raw_days) > app.config["MAX_EXTENSION_DAYS"]:
+        flash(f"Please select between 1 and {app.config['MAX_EXTENSION_DAYS']} additional days.", "error")
+        return redirect(url_for("my_library"))
+    if len(reason) < 5:
+        flash("Please provide a brief reason for your return extension request.", "error")
+        return redirect(url_for("my_library"))
+    days = int(raw_days)
+
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        br = db.execute(
+            """
+            SELECT br.*, b.title
+            FROM Borrowings br JOIN Books b ON b.book_id = br.book_id
+            WHERE br.borrowing_id = ? AND br.user_id = ?
+            """,
+            (borrowing_id, g.user["user_id"]),
+        ).fetchone()
+        if not br:
+            db.execute("ROLLBACK")
+            abort(404)
+        if br["status"] not in ("Issued", "Borrowed") or not br["due_date"]:
+            db.execute("ROLLBACK")
+            flash("Return extensions can only be requested for currently issued books with a due date.", "warning")
+            return redirect(url_for("my_library"))
+
+        dup = db.execute(
+            "SELECT 1 FROM Extension_Requests WHERE borrowing_id = ? AND status = 'Pending' LIMIT 1",
+            (borrowing_id,),
+        ).fetchone()
+        if dup:
+            db.execute("ROLLBACK")
+            flash("You already have a pending extension request for this book.", "warning")
+            return redirect(url_for("my_library"))
+
+        orig_due = datetime.strptime(br["due_date"][:10], "%Y-%m-%d").date()
+        new_due = (orig_due + timedelta(days=days)).strftime("%Y-%m-%d")
+        db.execute(
+            """
+            INSERT INTO Extension_Requests (
+                borrowing_id, user_id, original_due_date, requested_days, requested_due_date, reason, status
+            ) VALUES (?, ?, ?, ?, ?, ?, 'Pending')
+            """,
+            (borrowing_id, g.user["user_id"], br["due_date"][:10], days, new_due, reason[:600]),
+        )
+        db.execute("COMMIT")
+        flash(
+            f"Extension request submitted for '{br['title']}': +{days} days (new requested due date {new_due}).",
+            "success",
+        )
+    except (sqlite3.IntegrityError, ValueError):
+        db.execute("ROLLBACK")
+        flash("Could not submit extension request. Make sure no pending request already exists.", "error")
+    return redirect(url_for("my_library"))
+
+
+@app.route("/borrowings/<int:borrowing_id>/report-lost", methods=["POST"])
+@student_required
+def report_lost_book(borrowing_id: int):
+    description = request.form.get("description", "").strip()
+    if len(description) < 8:
+        flash("Please explain what happened (at least 8 characters).", "error")
+        return redirect(url_for("my_library"))
+
+    db = get_db()
+    br = db.execute(
+        """
+        SELECT br.borrowing_id, br.book_id, br.status, b.title
+        FROM Borrowings br JOIN Books b ON b.book_id = br.book_id
+        WHERE br.borrowing_id = ? AND br.user_id = ?
+        """,
+        (borrowing_id, g.user["user_id"]),
+    ).fetchone()
+    if not br:
+        abort(404)
+    if br["status"] not in ("Issued", "Borrowed"):
+        flash("Lost book reports can only be submitted for currently issued books.", "warning")
+        return redirect(url_for("my_library"))
+
+    existing = db.execute(
+        """
+        SELECT 1 FROM Lost_Book_Reports
+        WHERE borrowing_id = ? AND status IN ('Submitted', 'Under Review', 'Action Required')
+        LIMIT 1
+        """,
+        (borrowing_id,),
+    ).fetchone()
+    if existing:
+        flash("An open lost book report already exists for this loan.", "warning")
+        return redirect(url_for("my_library"))
+
+    db.execute(
+        """
+        INSERT INTO Lost_Book_Reports (borrowing_id, user_id, book_id, description, status)
+        VALUES (?, ?, ?, ?, 'Submitted')
+        """,
+        (borrowing_id, g.user["user_id"], br["book_id"], description[:1200]),
+    )
+    flash(f"Lost book report submitted for '{br['title']}'. The librarian will respond shortly.", "success")
+    return redirect(url_for("my_library"))
+
+
+@app.route("/notifications/<int:notification_id>/read", methods=["POST"])
+@student_required
+def mark_notification_read(notification_id: int):
+    get_db().execute(
+        "UPDATE Notifications SET is_read = 1 WHERE notification_id = ? AND user_id = ?",
+        (notification_id, g.user["user_id"]),
+    )
+    return redirect(safe_next_url(request.form.get("next", ""), url_for("dashboard")))
 
 
 # ---------------------------------------------------------------------------
@@ -937,9 +1193,12 @@ def contact():
 @app.route("/admin/setup", methods=["GET", "POST"])
 @app.route("/librarian/setup", methods=["GET", "POST"])
 def admin_setup():
-    """One-time librarian account setup route; locks permanently once an admin exists."""
+    """One-time single librarian account registration; locks permanently once created."""
     if admin_exists():
-        flash("A librarian account is already configured. Please sign in.", "warning")
+        if request.method == "POST":
+            flash(app.config["SINGLE_LIBRARIAN_MESSAGE"], "error")
+            return render_template("admin_setup.html", form={}, locked=True), 403
+        flash(app.config["SINGLE_LIBRARIAN_MESSAGE"], "warning")
         return redirect(url_for("librarian_login"))
 
     if request.method == "POST":
@@ -952,18 +1211,18 @@ def admin_setup():
 
         if len(full_name) < 2 or not EMAIL_RE.match(email) or len(password) < 8 or password != confirm:
             flash("Enter a valid name, email, and matching passwords (at least 8 characters).", "error")
-            return render_template("admin_setup.html", form=request.form), 400
+            return render_template("admin_setup.html", form=request.form, locked=False), 400
         if username and not USERNAME_RE.match(username):
             flash("Username must be 3–40 characters (letters, numbers, dots, underscores, hyphens).", "error")
-            return render_template("admin_setup.html", form=request.form), 400
+            return render_template("admin_setup.html", form=request.form, locked=False), 400
 
         db = get_db()
         try:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM Users WHERE role = 'admin' LIMIT 1").fetchone():
                 db.execute("ROLLBACK")
-                flash("Librarian setup is already complete.", "warning")
-                return redirect(url_for("librarian_login"))
+                flash(app.config["SINGLE_LIBRARIAN_MESSAGE"], "error")
+                return render_template("admin_setup.html", form={}, locked=True), 403
             cur = db.execute(
                 "INSERT INTO Users (full_name, email, username, phone, password_hash, role) VALUES (?, ?, ?, ?, ?, 'admin')",
                 (full_name[:120], email[:160], username or None, phone[:20], hash_password(password)),
@@ -972,20 +1231,23 @@ def admin_setup():
             session.clear()
             session["user_id"] = cur.lastrowid
             session["csrf_token"] = secrets.token_urlsafe(32)
-            flash("Librarian account created successfully.", "success")
+            flash("Single librarian account created successfully. Additional librarian registrations are now disabled.", "success")
             return redirect(url_for("librarian_dashboard"))
         except sqlite3.IntegrityError:
             db.execute("ROLLBACK")
+            if db.execute("SELECT 1 FROM Users WHERE role = 'admin' LIMIT 1").fetchone():
+                flash(app.config["SINGLE_LIBRARIAN_MESSAGE"], "error")
+                return render_template("admin_setup.html", form={}, locked=True), 403
             flash("That email or username is already in use.", "error")
-            return render_template("admin_setup.html", form=request.form), 400
+            return render_template("admin_setup.html", form=request.form, locked=False), 400
 
-    return render_template("admin_setup.html", form={})
+    return render_template("admin_setup.html", form={}, locked=False)
 
 
 VALID_ADMIN_SECTIONS = {
     "overview", "books", "add-book", "availability",
-    "borrow-requests", "issued", "returns", "exchanges",
-    "students", "reports",
+    "borrow-requests", "issued", "returns", "extensions",
+    "lost-reports", "exchanges", "students", "reports",
 }
 
 
@@ -994,11 +1256,25 @@ VALID_ADMIN_SECTIONS = {
 @admin_required
 def librarian_dashboard():
     db = get_db()
+    sync_due_date_notifications(db)
     section = request.args.get("section", "overview").strip()
     if section not in VALID_ADMIN_SECTIONS:
         section = "overview"
     q = request.args.get("q", "").strip()
     edit_book_id = request.args.get("edit_book", type=int)
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+
+    overdue_books = db.execute(
+        """
+        SELECT br.*, b.title, b.author, b.category, u.full_name AS student_name, u.email AS student_email, u.phone AS student_phone
+        FROM Borrowings br
+        JOIN Books b ON b.book_id = br.book_id
+        JOIN Users u ON u.user_id = br.user_id
+        WHERE br.status IN ('Issued', 'Borrowed') AND br.due_date IS NOT NULL AND br.due_date < ?
+        ORDER BY br.due_date ASC
+        """,
+        (today_iso,),
+    ).fetchall()
 
     stats = {
         "total_books": db.execute("SELECT COUNT(*) FROM Books").fetchone()[0],
@@ -1006,6 +1282,9 @@ def librarian_dashboard():
         "borrowed_books": db.execute("SELECT COALESCE(SUM(borrowed_copies), 0) FROM Books").fetchone()[0],
         "reserved_books": db.execute("SELECT COALESCE(SUM(reserved_copies), 0) FROM Books").fetchone()[0],
         "pending_borrow_requests": db.execute("SELECT COUNT(*) FROM Borrowings WHERE status = 'Pending'").fetchone()[0],
+        "pending_extensions": db.execute("SELECT COUNT(*) FROM Extension_Requests WHERE status = 'Pending'").fetchone()[0],
+        "open_lost_reports": db.execute("SELECT COUNT(*) FROM Lost_Book_Reports WHERE status IN ('Submitted', 'Under Review', 'Action Required')").fetchone()[0],
+        "overdue_count": len(overdue_books),
         "registered_students": db.execute("SELECT COUNT(*) FROM Users WHERE role = 'user'").fetchone()[0],
         "active_exchange_listings": db.execute("SELECT COUNT(*) FROM Exchange_Listings WHERE status = 'Available'").fetchone()[0],
         "pending_exchange_requests": db.execute("SELECT COUNT(*) FROM Exchange_Requests WHERE status = 'Pending'").fetchone()[0],
@@ -1054,6 +1333,33 @@ def librarian_dashboard():
         """
     ).fetchall()
 
+    extension_requests = db.execute(
+        """
+        SELECT er.*, b.title AS book_title, b.author AS book_author,
+               u.full_name AS student_name, u.email AS student_email, u.phone AS student_phone
+        FROM Extension_Requests er
+        JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+        JOIN Books b ON b.book_id = br.book_id
+        JOIN Users u ON u.user_id = er.user_id
+        ORDER BY CASE er.status WHEN 'Pending' THEN 0 WHEN 'Approved' THEN 1 ELSE 2 END, er.extension_id DESC
+        """
+    ).fetchall()
+
+    lost_reports = db.execute(
+        """
+        SELECT lr.*, b.title AS book_title, b.author AS book_author,
+               br.due_date, br.borrow_date,
+               u.full_name AS student_name, u.email AS student_email, u.phone AS student_phone
+        FROM Lost_Book_Reports lr
+        JOIN Books b ON b.book_id = lr.book_id
+        JOIN Borrowings br ON br.borrowing_id = lr.borrowing_id
+        JOIN Users u ON u.user_id = lr.user_id
+        ORDER BY CASE lr.status
+            WHEN 'Submitted' THEN 0 WHEN 'Under Review' THEN 1 WHEN 'Action Required' THEN 2 ELSE 3
+        END, lr.report_id DESC
+        """
+    ).fetchall()
+
     exchange_listings = db.execute(
         """
         SELECT el.*, u.full_name AS owner_name, u.email AS owner_email
@@ -1087,8 +1393,8 @@ def librarian_dashboard():
     ).fetchall()
 
     messages = db.execute("SELECT * FROM Contact_Messages ORDER BY message_id DESC").fetchall()
+    email_logs = db.execute("SELECT * FROM Email_Log ORDER BY email_id DESC LIMIT 30").fetchall()
 
-    # Category counts & report aggregations for Overview + Reports charts
     cat_counts = compute_category_counts(db)
     status_breakdown = {
         st: db.execute("SELECT COUNT(*) FROM Books WHERE availability_status = ?", (st,)).fetchone()[0]
@@ -1106,15 +1412,20 @@ def librarian_dashboard():
         "admin.html",
         section=section,
         q=q,
+        today_iso=today_iso,
         stats=stats,
         books=books,
         edit_book=edit_book,
         borrowings=borrowings,
         issued_books=issued_books,
+        overdue_books=overdue_books,
+        extension_requests=extension_requests,
+        lost_reports=lost_reports,
         exchange_listings=exchange_listings,
         exchange_requests=exchange_requests,
         students=students,
         messages=messages,
+        email_logs=email_logs,
         category_counts=cat_counts,
         status_breakdown=status_breakdown,
         borrow_status_breakdown=borrow_status_breakdown,
@@ -1283,16 +1594,22 @@ def admin_update_borrowing(borrowing_id: int):
     if action not in ("approve", "reject", "issue", "return"):
         abort(400)
 
+    raw_dur = request.form.get("approved_duration_days", "").strip()
+    override_dur = int(raw_dur) if raw_dur.isdigit() and int(raw_dur) in app.config["ALLOWED_DURATIONS"] else None
+
     db = get_db()
     today = datetime.now()
     today_iso = today.strftime("%Y-%m-%d")
-    due_iso = (today + timedelta(days=app.config["LOAN_DURATION_DAYS"])).strftime("%Y-%m-%d")
+    approval_email_payload = None
     try:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             """
-            SELECT br.*, b.title, b.total_copies, b.available_copies, b.reserved_copies, b.borrowed_copies
-            FROM Borrowings br JOIN Books b ON b.book_id = br.book_id
+            SELECT br.*, b.title, b.total_copies, b.available_copies, b.reserved_copies, b.borrowed_copies,
+                   u.full_name AS student_name, u.email AS student_email
+            FROM Borrowings br
+            JOIN Books b ON b.book_id = br.book_id
+            JOIN Users u ON u.user_id = br.user_id
             WHERE br.borrowing_id = ?
             """,
             (borrowing_id,),
@@ -1303,6 +1620,8 @@ def admin_update_borrowing(borrowing_id: int):
         bid = row["book_id"]
         avail, resv, brwd, total = int(row["available_copies"]), int(row["reserved_copies"]), int(row["borrowed_copies"]), int(row["total_copies"])
         st = row["status"]
+        chosen_dur = override_dur or int(row["approved_duration_days"] or row["requested_duration_days"] or app.config["LOAN_DURATION_DAYS"])
+        due_iso = (today + timedelta(days=chosen_dur)).strftime("%Y-%m-%d")
 
         if action == "approve":
             if st != "Pending":
@@ -1316,8 +1635,28 @@ def admin_update_borrowing(borrowing_id: int):
             new_avail, new_resv = avail - 1, resv + 1
             bst = compute_availability_status(new_avail, total, new_resv, brwd)
             db.execute("UPDATE Books SET available_copies=?, reserved_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_resv, bst, bid))
-            db.execute("UPDATE Borrowings SET status='Approved', admin_notes='Approved; ready for issue.' WHERE borrowing_id=?", (borrowing_id,))
-            flash(f"Approved borrowing request #{borrowing_id}.", "success")
+            db.execute(
+                """
+                UPDATE Borrowings
+                SET status='Approved', approved_duration_days=?, approved_date=?, due_date=?,
+                    admin_notes=?
+                WHERE borrowing_id=?
+                """,
+                (chosen_dur, today_iso, due_iso, f"Approved for {chosen_dur} days; ready for pickup.", borrowing_id),
+            )
+            create_notification(
+                db,
+                user_id=row["user_id"],
+                notif_type="borrow_approved",
+                title=f"Request Approved: {row['title']}",
+                message=(
+                    f"Approved for {chosen_dur} days (due {due_iso}). Collect at "
+                    f"{app.config['COLLECTION_LOCATION_LINE']} ({app.config['COLLECTION_TIMINGS_LINE']})."
+                ),
+                borrowing_id=borrowing_id,
+                due_date_snapshot=due_iso,
+            )
+            approval_email_payload = (row["student_email"], row["student_name"], row["title"], chosen_dur, due_iso, borrowing_id)
 
         elif action == "issue":
             if st not in ("Approved", "Pending"):
@@ -1334,8 +1673,16 @@ def admin_update_borrowing(borrowing_id: int):
                 new_avail, new_resv, new_brwd = avail, max(0, resv - 1), brwd + 1
             bst = compute_availability_status(new_avail, total, new_resv, new_brwd)
             db.execute("UPDATE Books SET available_copies=?, reserved_copies=?, borrowed_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_resv, new_brwd, bst, bid))
-            db.execute("UPDATE Borrowings SET status='Issued', borrow_date=?, due_date=?, admin_notes='Issued (14-day loan).' WHERE borrowing_id=?", (today_iso, due_iso, borrowing_id))
-            flash(f"Issued '{row['title']}' (due {due_iso}).", "success")
+            db.execute(
+                """
+                UPDATE Borrowings
+                SET status='Issued', borrow_date=?, approved_duration_days=?, approved_date=COALESCE(approved_date, ?),
+                    due_date=?, admin_notes=?
+                WHERE borrowing_id=?
+                """,
+                (today_iso, chosen_dur, today_iso, due_iso, f"Issued ({chosen_dur}-day loan).", borrowing_id),
+            )
+            flash(f"Issued '{row['title']}' for {chosen_dur} days (due {due_iso}).", "success")
 
         elif action == "return":
             if st not in ("Issued", "Borrowed"):
@@ -1347,6 +1694,7 @@ def admin_update_borrowing(borrowing_id: int):
             bst = compute_availability_status(new_avail, total, resv, new_brwd)
             db.execute("UPDATE Books SET available_copies=?, borrowed_copies=?, availability_status=? WHERE book_id=?", (new_avail, new_brwd, bst, bid))
             db.execute("UPDATE Borrowings SET status='Returned', return_date=?, admin_notes='Returned and verified.' WHERE borrowing_id=?", (today_iso, borrowing_id))
+            clear_future_reminders_for_borrowing(db, borrowing_id, row["due_date"])
             flash(f"Marked '{row['title']}' as Returned.", "success")
 
         elif action == "reject":
@@ -1362,10 +1710,154 @@ def admin_update_borrowing(borrowing_id: int):
             flash(f"Rejected borrowing request #{borrowing_id}.", "success")
 
         db.execute("COMMIT")
+        if approval_email_payload:
+            mail_res = send_approval_email(db, *approval_email_payload)
+            if mail_res["sent"]:
+                flash(f"Approved request #{borrowing_id} ({approval_email_payload[3]} days) and sent confirmation email.", "success")
+            else:
+                flash(f"Approved request #{borrowing_id} ({approval_email_payload[3]} days). {mail_res['message']}", "warning")
+        sync_due_date_notifications(db)
     except sqlite3.Error:
         db.execute("ROLLBACK")
         flash("Database error while updating borrowing.", "error")
     return redirect(url_for("librarian_dashboard", section=return_section))
+
+
+@app.route("/admin/extensions/<int:extension_id>/review", methods=["POST"])
+@app.route("/librarian/extensions/<int:extension_id>/review", methods=["POST"])
+@admin_required
+def admin_review_extension(extension_id: int):
+    action = request.form.get("action", "").strip().lower()
+    note = request.form.get("librarian_notes", "").strip()[:400]
+    if action not in ("approve", "reject"):
+        abort(400)
+
+    db = get_db()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        ext = db.execute(
+            """
+            SELECT er.*, br.due_date AS current_due_date, br.approved_duration_days, b.title AS book_title
+            FROM Extension_Requests er
+            JOIN Borrowings br ON br.borrowing_id = er.borrowing_id
+            JOIN Books b ON b.book_id = br.book_id
+            WHERE er.extension_id = ?
+            """,
+            (extension_id,),
+        ).fetchone()
+        if not ext:
+            db.execute("ROLLBACK")
+            abort(404)
+        if ext["status"] != "Pending":
+            db.execute("ROLLBACK")
+            flash(f"Extension request #{extension_id} is already {ext['status']}.", "warning")
+            return redirect(url_for("librarian_dashboard", section="extensions"))
+
+        if action == "approve":
+            old_due = ext["current_due_date"] or ext["original_due_date"]
+            new_due = ext["requested_due_date"]
+            new_dur = int(ext["approved_duration_days"] or 14) + int(ext["requested_days"])
+            db.execute(
+                "UPDATE Borrowings SET due_date=?, approved_duration_days=? WHERE borrowing_id=?",
+                (new_due, new_dur, ext["borrowing_id"]),
+            )
+            db.execute(
+                "UPDATE Extension_Requests SET status='Approved', librarian_notes=?, reviewed_at=? WHERE extension_id=?",
+                (note or "Extension approved.", now_str, extension_id),
+            )
+            clear_future_reminders_for_borrowing(db, ext["borrowing_id"], old_due)
+            create_notification(
+                db,
+                user_id=ext["user_id"],
+                notif_type="extension_approved",
+                title=f"Extension Approved: {ext['book_title']}",
+                message=f"Your extension of +{ext['requested_days']} days was approved. New due date: {new_due}.",
+                borrowing_id=ext["borrowing_id"],
+                due_date_snapshot=new_due,
+            )
+            flash(f"Approved extension #{extension_id}. Updated due date to {new_due}.", "success")
+        else:
+            db.execute(
+                "UPDATE Extension_Requests SET status='Rejected', librarian_notes=?, reviewed_at=? WHERE extension_id=?",
+                (note or "Extension request declined; please return by original due date.", now_str, extension_id),
+            )
+            create_notification(
+                db,
+                user_id=ext["user_id"],
+                notif_type="extension_rejected",
+                title=f"Extension Rejected: {ext['book_title']}",
+                message=f"Your extension request was declined. Original due date remains {ext['original_due_date']}.",
+                borrowing_id=ext["borrowing_id"],
+                due_date_snapshot=ext["original_due_date"],
+            )
+            flash(f"Rejected extension request #{extension_id}. Original due date retained.", "success")
+        db.execute("COMMIT")
+        sync_due_date_notifications(db)
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash("Could not update extension request.", "error")
+    return redirect(url_for("librarian_dashboard", section="extensions"))
+
+
+@app.route("/admin/lost-reports/<int:report_id>/respond", methods=["POST"])
+@app.route("/librarian/lost-reports/<int:report_id>/respond", methods=["POST"])
+@admin_required
+def admin_respond_lost_report(report_id: int):
+    status = request.form.get("status", "Under Review").strip()
+    response_text = request.form.get("librarian_response", "").strip()[:1000]
+    if status not in app.config["LOST_REPORT_STATUSES"]:
+        flash("Invalid lost report status.", "error")
+        return redirect(url_for("librarian_dashboard", section="lost-reports"))
+    if not response_text:
+        flash("Please write a response for the student.", "error")
+        return redirect(url_for("librarian_dashboard", section="lost-reports"))
+
+    db = get_db()
+    rep = db.execute(
+        """
+        SELECT lr.report_id, lr.user_id, lr.borrowing_id, b.title AS book_title,
+               u.full_name AS student_name, u.email AS student_email
+        FROM Lost_Book_Reports lr
+        JOIN Books b ON b.book_id = lr.book_id
+        JOIN Users u ON u.user_id = lr.user_id
+        WHERE lr.report_id = ?
+        """,
+        (report_id,),
+    ).fetchone()
+    if not rep:
+        abort(404)
+
+    db.execute(
+        """
+        UPDATE Lost_Book_Reports
+        SET status = ?, librarian_response = ?, updated_at = datetime('now')
+        WHERE report_id = ?
+        """,
+        (status, response_text, report_id),
+    )
+    create_notification(
+        db,
+        user_id=rep["user_id"],
+        notif_type="lost_report_update",
+        title=f"Lost Book Report Update: {rep['book_title']}",
+        message=f"Status: {status}. Librarian response: {response_text[:300]}",
+        borrowing_id=rep["borrowing_id"],
+    )
+    mail_res = send_lost_report_response_email(
+        db,
+        student_email=rep["student_email"],
+        student_name=rep["student_name"],
+        book_title=rep["book_title"],
+        status=status,
+        librarian_response=response_text,
+        borrowing_id=rep["borrowing_id"],
+    )
+    if mail_res["sent"]:
+        flash(f"Updated lost book report #{report_id} ({status}) and emailed the response to {rep['student_email']}.", "success")
+    else:
+        flash(f"Updated lost book report #{report_id} ({status}). Email status: {mail_res['message']}", "warning")
+    return redirect(url_for("librarian_dashboard", section="lost-reports"))
 
 
 @app.route("/admin/listings/<int:listing_id>/manage", methods=["POST"])
